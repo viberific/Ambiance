@@ -1829,9 +1829,10 @@ void handleOtaFinish() {
  * M26: Arduino's start-up code marks a freshly installed image as good before
  * setup() even runs, unless this returns true, which left the health check
  * below with nothing to decide. The core already declares it with C linkage
- * (esp32-hal.h), so this definition takes that linkage. Writing extern "C"
- * here made Arduino's prototype generator give setup() and loop() C linkage
- * too, which does not compile.
+ * (esp32-hal.h), so this definition takes that linkage. Do not spell out a C
+ * linkage specifier anywhere in this sketch, not even in a comment: Arduino's
+ * prototype generator then applies it to every prototype, setup() and loop()
+ * included, and the sketch stops compiling.
  */
 bool verifyRollbackLater() {
   return true;
