@@ -22,9 +22,24 @@
  *   - text never drops below 55% white on glass.
  */
 
-/** The large frosted surface: the settings menu and dialogs. */
+/**
+ * The large frosted surface: the settings menu and dialogs over the artwork.
+ *
+ * E3: the blur radius was 2.25rem over a 78 x 29 rem panel. Blur cost grows
+ * with the radius, and the artwork behind the menu is held still while it is
+ * open (rotation pauses and brightness changes apply without animating, E17),
+ * so 1.5rem looks the same frosted and is far cheaper to keep up.
+ */
 export const GLASS_PANEL =
-  'border border-white/15 bg-canvas-ink/45 bg-linear-to-b from-white/[0.11] to-white/[0.03] shadow-[0_2rem_6rem_rgba(0,0,0,0.5),inset_0_0.0625rem_0_rgba(255,255,255,0.16)] backdrop-blur-[2.25rem] backdrop-saturate-150';
+  'border border-white/15 bg-canvas-ink/50 bg-linear-to-b from-white/[0.11] to-white/[0.03] shadow-[0_2rem_6rem_rgba(0,0,0,0.5),inset_0_0.0625rem_0_rgba(255,255,255,0.16)] backdrop-blur-[1.5rem] backdrop-saturate-150';
+
+/**
+ * E4: a dialog opened on top of the settings menu used to blur again over the
+ * menu's own blur, two full blurs at once. Over the menu a dialog uses this
+ * instead: the same look, from a denser fill and no blur of its own.
+ */
+export const GLASS_SOLID =
+  'border border-white/15 bg-canvas-ink/90 bg-linear-to-b from-white/[0.11] to-white/[0.03] shadow-[0_2rem_6rem_rgba(0,0,0,0.5),inset_0_0.0625rem_0_rgba(255,255,255,0.16)]';
 
 /** Small frosted surface floating directly over the artwork: pills, tooltips. */
 export const GLASS_POPOVER =

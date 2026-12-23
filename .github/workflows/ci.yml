@@ -6,18 +6,95 @@ on:
   pull_request:
   workflow_dispatch:
 
+# L56: least privilege. Nothing in CI writes to the repository.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded pull-request runs are cancelled. Runs on main are not, so every
+  # commit that lands on main gets a complete result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# L56: every action is pinned to a full commit SHA, with the release it came
+# from in the trailing comment. A tag can be moved to different code; a SHA
+# cannot. To update one, look up the new release's commit and change both.
 
 jobs:
+  # E15: decide which of the slow jobs this change can affect. A plain shell
+  # step rather than a third-party filter action, so there is nothing else to
+  # trust. A job it switches off reports as "skipped", which a required status
+  # check accepts, and the workflow as a whole still reports a result.
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-latest
+    outputs:
+      android: ${{ steps.filter.outputs.android }}
+      firmware: ${{ steps.filter.outputs.firmware }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # A pull request is checked out as its merge commit, so HEAD^1 is the
+          # base branch it merges into.
+          fetch-depth: 2
+
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          android=true
+          firmware=true
+
+          base=""
+          case "$EVENT_NAME" in
+            pull_request)
+              base="$(git rev-parse HEAD^1)"
+              ;;
+            push)
+              # A new branch, or a force push whose old head is gone, has no
+              # usable "before": build everything.
+              if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+                if git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null \
+                  || git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null; then
+                  base="$BEFORE_SHA"
+                fi
+              fi
+              ;;
+          esac
+
+          if [ -n "$base" ]; then
+            android=false
+            firmware=false
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              case "$file" in
+                .github/workflows/ci.yml) android=true; firmware=true ;;
+                firmware/*) firmware=true ;;
+                *.md | docs/* | LICENSE) ;;
+                *) android=true ;;
+              esac
+            done < <(git diff --name-only "$base" HEAD)
+            echo "Compared against $base"
+          else
+            echo "No base commit to compare against; running everything."
+          fi
+
+          echo "android=$android" >> "$GITHUB_OUTPUT"
+          echo "firmware=$firmware" >> "$GITHUB_OUTPUT"
+          echo "android=$android firmware=$firmware"
+
   web:
     name: Web (typecheck, lint, test, build)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -43,108 +120,183 @@ jobs:
       - name: Build
         run: npm run build:only
 
-      - uses: actions/upload-artifact@v4
+      # E33: the android job reuses this bundle instead of building it again.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: web-dist
           path: dist
           retention-days: 7
+          if-no-files-found: error
 
   android:
     name: Android (assemble)
     runs-on: ubuntu-latest
-    needs: web
+    needs: [changes, web]
+    if: needs.changes.outputs.android == 'true'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: temurin
           java-version: 21
 
       # Pin the Gradle CLI used to regenerate the wrapper JAR. ubuntu-latest
       # now ships Gradle >= 9.6, which AGP 8.13 cannot run under (the wrapper
-      # task configures the project first and fails). Mirrors
-      # build-android-tv-apk.yml.
+      # task configures the project first and fails). Mirrors release.yml and
+      # build-android-tv-apk.yml. It also caches Gradle's downloads.
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ac638b010cf58a27ee6c972d7336334ccaf61c96 # v4.4.1
         with:
           gradle-version: 8.14.3
 
+      # Needed for node_modules/@capacitor/android (a Gradle project) and the
+      # Capacitor CLI.
       - run: npm ci
 
+      # E33: the web job already built and tested this bundle. Reuse it rather
+      # than running tsc and Vite a second time.
+      - name: Download web bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: web-dist
+          path: dist
+
       # BUILD-01: settings.gradle includes :capacitor-cordova-android-plugins,
-      # which does not exist in a fresh clone. `cap sync` generates it. Without
-      # this step Gradle configuration fails before it compiles anything.
-      - name: Build web bundle and sync Capacitor
-        run: npm run android:prepare
+      # which does not exist in a fresh clone. `cap sync` generates it, and
+      # copies dist/ into the Android project.
+      - name: Sync Capacitor
+        run: npx cap sync android
 
       # Per android/BINARY_FREE_SETUP.md the wrapper JAR is intentionally not
       # committed, so it has to be regenerated before ./gradlew will run.
       - name: Restore Gradle wrapper
+        working-directory: android
         run: |
-          cd android
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
             gradle wrapper --gradle-version 8.14.3
           fi
-
-      - name: Assemble debug
-        run: |
-          cd android
           chmod +x gradlew
-          ./gradlew --no-daemon assembleDebug
 
-      - name: Unit tests
-        run: |
-          cd android
-          ./gradlew --no-daemon testDebugUnitTest
+      - name: Assemble debug and run unit tests
+        working-directory: android
+        run: ./gradlew assembleDebug testDebugUnitTest
 
-      - uses: actions/upload-artifact@v4
+      # L54: lint errors now fail the build (abortOnError true in
+      # app/build.gradle). Warnings stay warnings.
+      - name: Android lint
+        working-directory: android
+        run: ./gradlew :app:lintDebug
+
+      # L54: CI never built the minified release, so an R8 rule problem could
+      # only be found by publishing. This builds it unsigned; release.yml is
+      # the only place with the key. L53: the build refuses to be unsigned
+      # unless told so explicitly, which is what the flag does.
+      - name: Assemble minified release (unsigned)
+        working-directory: android
+        run: ./gradlew assembleRelease -PallowUnsignedRelease=true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload lint report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-lint-report
+          path: android/app/build/reports/lint-results-debug.html
+          retention-days: 7
+          if-no-files-found: ignore
 
   # FW-03 was a compile error that shipped undetected because nothing ever built
-  # the firmware in CI. This job exists so that cannot recur — which only works
-  # if it actually runs; see BUILD-12 below.
+  # the firmware in CI. This job exists so that cannot recur.
   firmware:
     name: Firmware (compile)
     runs-on: ubuntu-latest
+    needs: changes
+    if: needs.changes.outputs.firmware == 'true'
+    # L59: every version is pinned, so a compile today and a compile in six
+    # months use the same toolchain and libraries. To move to a newer core or
+    # library, change it here (the cache key follows automatically) and check
+    # the sketch still compiles and runs on a real board.
+    env:
+      ARDUINO_CLI_VERSION: 1.2.2
+      ESP32_CORE_VERSION: 3.3.0
+      # Firmware 7 talks to the TCS34725 directly over Wire, so the Adafruit
+      # library and its BusIO dependency are no longer needed. Libraries are
+      # installed with --no-deps so nothing floats.
+      LIB_WIFIMANAGER: 2.0.17
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      # BUILD-12: this passed `-b /usr/local/bin`, borrowing a flag convention
-      # from other Go installers that arduino-cli's install.sh does not have.
-      # Its first positional argument is the VERSION TAG, so `-b` was taken as
-      # the version and the script built the download URL
-      #   arduino-cli_-b_Linux_64bit.tar.gz
-      # which 404s. The install directory comes from the BINDIR environment
-      # variable instead, and `/usr/local/bin` was silently ignored — the script
-      # reported "Installing in $PWD/bin" the whole time.
+      # BUILD-12 / L56: this used to pipe install.sh from arduino-cli's master
+      # branch into sh, which runs whatever that branch holds on the day (and
+      # BUILD-12 was that script's flags being misread). It is now one fixed
+      # release, downloaded from that release's assets and checked against the
+      # checksum file published with it before anything is unpacked.
       - name: Install arduino-cli
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -o pipefail
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh \
-            | BINDIR="$HOME/.local/bin" sh
+          set -euo pipefail
+          tarball="arduino-cli_${ARDUINO_CLI_VERSION}_Linux_64bit.tar.gz"
+          workdir="$RUNNER_TEMP/arduino-cli"
+          mkdir -p "$workdir" "$HOME/.local/bin"
+          gh release download "v${ARDUINO_CLI_VERSION}" --repo arduino/arduino-cli \
+            --dir "$workdir" --pattern "$tarball" --pattern '*checksums*'
+          expected="$(cat "$workdir"/*checksums* | awk -v f="$tarball" '$2 == f || $2 == "*" f { print $1 }')"
+          if [ -z "$expected" ]; then
+            echo "::error::No checksum for $tarball in the release's checksum file"
+            exit 1
+          fi
+          (cd "$workdir" && echo "$expected  $tarball" | sha256sum --check --strict -)
+          tar -xzf "$workdir/$tarball" -C "$HOME/.local/bin" arduino-cli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           # GITHUB_PATH only affects later steps, so verify by full path here.
           # A broken install must fail now, not three steps downstream.
           "$HOME/.local/bin/arduino-cli" version
 
+      # E15: the ESP32 core and its toolchains are hundreds of MB and used to be
+      # downloaded on every push. The key is the exact set of pinned versions,
+      # so changing any of them starts a fresh cache. Downloaded archives
+      # (staging/) are left out; only the unpacked tools are kept.
+      - name: Restore ESP32 toolchain cache
+        id: arduino-cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.arduino15
+            !~/.arduino15/staging
+            ~/Arduino/libraries
+          key: arduino-${{ runner.os }}-cli${{ env.ARDUINO_CLI_VERSION }}-esp32-${{ env.ESP32_CORE_VERSION }}-wm${{ env.LIB_WIFIMANAGER }}
+
       - name: Install ESP32 core and libraries
+        if: steps.arduino-cache.outputs.cache-hit != 'true'
         run: |
-          arduino-cli config init
+          set -euo pipefail
+          arduino-cli config init --overwrite
           arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
           arduino-cli core update-index
-          arduino-cli core install esp32:esp32
-          arduino-cli lib install "Adafruit TCS34725"
-          arduino-cli lib install "WiFiManager"
+          arduino-cli core install "esp32:esp32@${ESP32_CORE_VERSION}"
+          arduino-cli lib install --no-deps "WiFiManager@${LIB_WIFIMANAGER}"
+
+      - name: Show toolchain versions
+        run: |
+          arduino-cli core list
+          arduino-cli lib list
 
       - name: Compile sketch
         run: |

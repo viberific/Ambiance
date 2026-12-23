@@ -2,7 +2,7 @@
  * @file Settings > Sensors: discovery, pairing, passwords, telemetry. VISUAL.
  */
 
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { KeyRound, Loader2, Plus, RefreshCw } from 'lucide-react';
 
 import { SettingTooltip } from './TvSlider';
@@ -15,6 +15,7 @@ import {
   MIN_ADMIN_PASSWORD_LENGTH,
   SETUP_PORTAL_SSID,
   displayName,
+  normaliseSensorName,
 } from '../lib/sensor-utils';
 import type { DialogRequest } from './Dialog';
 import type { ConnectionState, SensorCallOutcome, SensorInfo, Telemetry } from '../lib/types';
@@ -35,6 +36,7 @@ export interface SensorPanelProps {
   onForget: (id: string) => void;
   onRename: (id: string, name: string) => Promise<SensorCallOutcome>;
   onPair: (id: string) => Promise<SensorCallOutcome>;
+  onUnpair: (id: string) => Promise<SensorCallOutcome>;
   onAddManual: (address: string) => Promise<{ outcome: SensorCallOutcome; sensorId: string }>;
   onSetCredentials: (user: string, password: string) => void;
   onChangePassword: (id: string, password: string) => Promise<SensorCallOutcome>;
@@ -56,6 +58,7 @@ export function SensorPanel(props: SensorPanelProps) {
     onForget,
     onRename,
     onPair,
+    onUnpair,
     onAddManual,
     onSetCredentials,
     onChangePassword,
@@ -65,6 +68,16 @@ export function SensorPanel(props: SensorPanelProps) {
   const [manualAddress, setManualAddress] = useState('');
   const [renameDrafts, setRenameDrafts] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  /** L37: read synchronously, so a second press in the same instant is ignored. */
+  const busyRef = useRef(false);
+  /**
+   * H12: the action that was waiting for a password. After the password is
+   * saved (or changed) it runs again, instead of the user having to find the
+   * button that failed and press it a second time.
+   */
+  const retryAfterPassword = useRef<(() => void) | null>(null);
+  const sensorsRef = useRef(sensors);
+  sensorsRef.current = sensors;
 
   /**
    * WEB-02: every write endpoint needs HTTP Basic auth, and the old client sent
@@ -83,7 +96,12 @@ export function SensorPanel(props: SensorPanelProps) {
         submitLabel: 'Save password',
         onSubmit: (value) => {
           const password = value.trim();
-          if (password) onSetCredentials(DEFAULT_ADMIN_USER, password);
+          if (!password) return;
+          onSetCredentials(DEFAULT_ADMIN_USER, password);
+          const retry = retryAfterPassword.current;
+          retryAfterPassword.current = null;
+          // After this render, so the retry sends the password just saved.
+          if (retry) setTimeout(retry, 0);
         },
       },
     });
@@ -107,32 +125,60 @@ export function SensorPanel(props: SensorPanelProps) {
           submitLabel: 'Update password',
           onSubmit: (value) => {
             const password = value.trim();
-            if (password.length < MIN_ADMIN_PASSWORD_LENGTH) {
-              showDialog({
-                title: 'Password too short',
-                message: `The sensor requires at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`,
-              });
+            const problem = passwordProblem(password);
+            if (problem) {
+              /*
+               * L37: a password that was too short used to end the flow, and
+               * the sensor stayed unsecured until the user found the button
+               * again. The reason is shown, then the prompt comes straight
+               * back.
+               */
+              showDialog({ title: 'Choose another password', message: problem });
+              promptForNewPasswordRef.current(sensorId);
               return;
             }
-            void (async () => {
+            void run(async () => {
               const outcome = await onChangePassword(sensorId, password);
-              showDialog({ title: 'Sensor password', message: describeOutcome(outcome) });
-            })();
+              if (outcome === 'ok') {
+                showDialog({ title: 'Sensor password', message: 'The new password is set.' });
+                // H12: carry on with what needed the new password (pairing).
+                const retry = retryAfterPassword.current;
+                retryAfterPassword.current = null;
+                if (retry) setTimeout(retry, 0);
+                return;
+              }
+              showDialog({
+                title: 'Sensor password',
+                message:
+                  outcome === 'unreachable'
+                    ? 'The sensor did not answer. It may still have taken the new password, so try the new one first.'
+                    : describeOutcome(outcome),
+              });
+            });
           },
         },
       });
     },
+    // run is defined below and stable; read through a ref to avoid ordering issues.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [showDialog, onChangePassword],
   );
+  const promptForNewPasswordRef = useRef(promptForNewPassword);
+  promptForNewPasswordRef.current = promptForNewPassword;
 
   /** Routes a failed call to the action that actually resolves it. */
   const handleOutcome = useCallback(
-    (sensorId: string, title: string, outcome: SensorCallOutcome) => {
-      if (outcome === 'unauthorized') {
+    (sensorId: string, title: string, outcome: SensorCallOutcome, retry?: () => void) => {
+      if (outcome === 'unauthorized' || outcome === 'needs_password') {
+        retryAfterPassword.current = retry ?? null;
+        if (outcome === 'unauthorized') {
+          showDialog({ title, message: describeOutcome(outcome) });
+        }
         promptForCredentials();
         return;
       }
       if (outcome === 'password_change_required') {
+        retryAfterPassword.current = retry ?? null;
         promptForNewPassword(sensorId);
         return;
       }
@@ -143,30 +189,57 @@ export function SensorPanel(props: SensorPanelProps) {
     [promptForCredentials, promptForNewPassword, showDialog],
   );
 
-  /** Wraps an async action with the busy flag so buttons cannot double-fire. */
+  /**
+   * Wraps an async action with the busy flag so buttons cannot double-fire.
+   * L37: a press while busy (Enter in a field, a second Save) is ignored.
+   */
   const run = useCallback(async (action: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       await action();
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   }, []);
 
   const pairSensorById = useCallback(
-    (sensorId: string) =>
+    (sensorId: string): Promise<void> =>
       run(async () => {
         const outcome = await onPair(sensorId);
-        handleOutcome(sensorId, 'Pairing', outcome);
+        handleOutcome(sensorId, 'Pairing', outcome, () => void pairSensorById(sensorId));
       }),
     [run, onPair, handleOutcome],
+  );
+
+  const unpairSensorById = useCallback(
+    (sensorId: string) =>
+      run(async () => {
+        const outcome = await onUnpair(sensorId);
+        handleOutcome(sensorId, 'Unpair', outcome, () => void unpairSensorById(sensorId));
+      }),
+    [run, onUnpair, handleOutcome],
   );
 
   const renameSensorById = useCallback(
     (sensorId: string) =>
       run(async () => {
         const draft = renameDrafts[sensorId];
-        if (draft === undefined || !draft.trim()) return;
+        const sensor = sensorsRef.current[sensorId];
+        const current = sensor ? displayName(sensor.name, sensor.firmwareVersion) : '';
+        /*
+         * L37: pressing Save with the name untouched (or emptied) used to do
+         * nothing at all, which reads as a broken button.
+         */
+        if (draft === undefined || !draft.trim() || normaliseSensorName(draft) === sensor?.name) {
+          showDialog({
+            title: 'Rename',
+            message: `Type a new name first. This sensor is already called ${current || 'that'}.`,
+          });
+          return;
+        }
         const outcome = await onRename(sensorId, draft);
         if (outcome === 'unreachable') {
           showDialog({
@@ -175,7 +248,7 @@ export function SensorPanel(props: SensorPanelProps) {
           });
           return;
         }
-        handleOutcome(sensorId, 'Rename', outcome);
+        handleOutcome(sensorId, 'Rename', outcome, () => void renameSensorById(sensorId));
       }),
     [run, renameDrafts, onRename, showDialog, handleOutcome],
   );
@@ -198,17 +271,38 @@ export function SensorPanel(props: SensorPanelProps) {
          * path a brand-new sensor takes.
          */
         if (sensorId) setManualAddress('');
-        handleOutcome(sensorId, 'Add sensor', outcome);
+        /*
+         * L37: a sensor added by address that turned out to be paired to
+         * another TV only got a dead-end message; it now gets the same offer
+         * to switch it here as choosing it from the list does.
+         */
+        if (outcome === 'already_paired_elsewhere' && sensorId) {
+          showDialog({
+            title: 'Sensor paired elsewhere',
+            message: 'This sensor is currently paired to another TV. Switch it to this one?',
+            actions: [
+              { label: 'Cancel' },
+              {
+                label: 'Switch',
+                variant: 'primary',
+                onSelect: () => void pairSensorById(sensorId),
+              },
+            ],
+          });
+          return;
+        }
+        handleOutcome(sensorId, 'Add sensor', outcome, () => void pairSensorById(sensorId));
       }),
-    [run, manualAddress, onAddManual, showDialog, handleOutcome],
+    [run, manualAddress, onAddManual, showDialog, handleOutcome, pairSensorById],
   );
 
   const selectSensor = useCallback(
-    (id: string, sensor: SensorInfo) => {
-      if (id === selectedSensorId) return;
+    (id: string) => {
+      if (busyRef.current) return;
+      const sensor = sensorsRef.current[id];
+      if (!sensor) return;
 
-      // WEB-45: a sensor already paired to THIS TV was described as belonging
-      // to another one every time it was re-selected.
+      // WEB-45: a sensor already paired to THIS TV is not "paired elsewhere".
       if (sensor.pairedTvId && sensor.pairedTvId !== tvId) {
         showDialog({
           title: 'Sensor paired elsewhere',
@@ -221,17 +315,27 @@ export function SensorPanel(props: SensorPanelProps) {
         return;
       }
 
-      onSelect(id);
+      /*
+       * H12: this used to return straight away for the sensor already
+       * selected, so an active sensor that had never paired could not be
+       * paired again by pressing it.
+       */
+      if (id === selectedSensorId && sensor.pairedTvId === tvId) return;
+      if (id !== selectedSensorId) onSelect(id);
       void pairSensorById(id);
     },
     [selectedSensorId, tvId, showDialog, pairSensorById, onSelect],
   );
 
   const confirmForget = useCallback(
-    (id: string, sensor: SensorInfo) => {
+    (id: string) => {
+      // L37: Forget used to be allowed while another action on the sensor ran.
+      if (busyRef.current) return;
+      const sensor = sensorsRef.current[id];
+      if (!sensor) return;
       showDialog({
         title: 'Forget sensor',
-        message: `Remove ${displayName(sensor.name)} from this TV? The sensor itself is not changed.`,
+        message: `Remove ${displayName(sensor.name, sensor.firmwareVersion)} from this TV? The sensor itself is not changed.`,
         actions: [
           { label: 'Cancel' },
           { label: 'Forget', variant: 'danger', onSelect: () => onForget(id) },
@@ -240,6 +344,13 @@ export function SensorPanel(props: SensorPanelProps) {
     },
     [showDialog, onForget],
   );
+
+  const onRenameDraftChange = useCallback(
+    (id: string, value: string) => setRenameDrafts((previous) => ({ ...previous, [id]: value })),
+    [],
+  );
+  const onRenameRow = useCallback((id: string) => void renameSensorById(id), [renameSensorById]);
+  const onUnpairRow = useCallback((id: string) => void unpairSensorById(id), [unpairSensorById]);
 
   const entries = Object.entries(sensors);
 
@@ -264,9 +375,11 @@ export function SensorPanel(props: SensorPanelProps) {
 
           <button
             type="button"
-            onClick={onRescan}
-            disabled={isScanning}
-            className={cx(BUTTON, 'flex items-center gap-2 py-2 disabled:opacity-50')}
+            onClick={() => {
+              if (!isScanning) onRescan();
+            }}
+            aria-disabled={isScanning}
+            className={cx(BUTTON, 'flex items-center gap-2 py-2 aria-disabled:opacity-50')}
           >
             {isScanning ? (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -313,18 +426,19 @@ export function SensorPanel(props: SensorPanelProps) {
               entries.map(([id, sensor]) => (
                 <SensorListItem
                   key={id}
+                  id={id}
                   sensor={sensor}
                   isActive={id === selectedSensorId}
+                  isPairedHere={sensor.pairedTvId === tvId}
                   isBusy={busy}
-                  renameDraft={renameDrafts[id] ?? displayName(sensor.name)}
+                  renameDraft={renameDrafts[id] ?? displayName(sensor.name, sensor.firmwareVersion)}
                   hasPendingRename={Boolean(pendingRenames[id])}
-                  onRenameDraftChange={(value) =>
-                    setRenameDrafts((previous) => ({ ...previous, [id]: value }))
-                  }
-                  onSelect={() => selectSensor(id, sensor)}
-                  onRename={() => void renameSensorById(id)}
-                  onForget={() => confirmForget(id, sensor)}
-                  onSecure={() => promptForNewPassword(id)}
+                  onRenameDraftChange={onRenameDraftChange}
+                  onSelect={selectSensor}
+                  onRename={onRenameRow}
+                  onUnpair={onUnpairRow}
+                  onForget={confirmForget}
+                  onSecure={promptForNewPassword}
                 />
               ))
             )}
@@ -348,9 +462,9 @@ export function SensorPanel(props: SensorPanelProps) {
             />
             <button
               type="button"
-              disabled={busy || !manualAddress.trim()}
+              aria-disabled={busy || !manualAddress.trim()}
               onClick={() => void addManual()}
-              className={cx(BUTTON, 'flex shrink-0 items-center gap-2 disabled:opacity-40')}
+              className={cx(BUTTON, 'flex shrink-0 items-center gap-2 aria-disabled:opacity-40')}
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
               Add
@@ -362,4 +476,21 @@ export function SensorPanel(props: SensorPanelProps) {
       </div>
     </section>
   );
+}
+
+/**
+ * The sensor's own password rules (firmware 7): at least the minimum and at
+ * most 128 bytes of UTF-8, with no control characters. Null when acceptable.
+ */
+function passwordProblem(password: string): string | null {
+  const bytes = new TextEncoder().encode(password).length;
+  if (bytes < MIN_ADMIN_PASSWORD_LENGTH) {
+    return `The sensor needs at least ${MIN_ADMIN_PASSWORD_LENGTH} characters.`;
+  }
+  if (bytes > 128) return 'That password is longer than the sensor accepts. Use a shorter one.';
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(password)) {
+    return 'The password can only use letters, numbers, spaces and symbols.';
+  }
+  return null;
 }

@@ -6,7 +6,10 @@ buildscript {
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:8.13.0'
-        classpath 'com.google.gms:google-services:4.4.4'
+        // E35: com.google.gms:google-services was on the classpath for a
+        // push-notification plugin this app never applies (there is no
+        // google-services.json and no Firebase dependency). It is gone, along
+        // with the try/apply block at the bottom of app/build.gradle.
         // NOTE: Do not place your application dependencies here; they belong
         // in the individual module build.gradle files
     }

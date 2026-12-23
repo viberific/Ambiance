@@ -44,21 +44,31 @@ const STORAGE_OK = typeof window !== 'undefined' && available();
 /** In-memory mirror so the app still works when localStorage is unavailable. */
 const memory = new Map<string, string>();
 
+/*
+ * L17: when a write failed (storage full) the value went to memory, but reads
+ * still went to localStorage first and returned the OLD value. The memory
+ * copy is now checked first, because it only exists when it is newer.
+ */
 function readRaw(key: string): string | null {
-  if (!STORAGE_OK) return memory.get(key) ?? null;
+  if (memory.has(key)) return memory.get(key) ?? null;
+  if (!STORAGE_OK) return null;
   return window.localStorage.getItem(key);
 }
 
-function writeRaw(key: string, value: string): void {
+/** True when the value reached persistent storage. */
+function writeRaw(key: string, value: string): boolean {
   if (!STORAGE_OK) {
     memory.set(key, value);
-    return;
+    return false;
   }
   try {
     window.localStorage.setItem(key, value);
+    memory.delete(key);
+    return true;
   } catch {
     // Quota exceeded. Degrade to memory rather than throwing mid-render.
     memory.set(key, value);
+    return false;
   }
 }
 
@@ -66,8 +76,33 @@ export function load<T>(key: string, fallback: T): T {
   return safeParse<T>(readRaw(PREFIX + key), fallback);
 }
 
-export function save<T>(key: string, value: T): void {
-  writeRaw(PREFIX + key, JSON.stringify(value));
+/** Returns true when the value reached persistent storage (not just memory). */
+export function save<T>(key: string, value: T): boolean {
+  return writeRaw(PREFIX + key, JSON.stringify(value));
+}
+
+/** True when `key` has ever been saved (in storage or, after a failed write, in memory). */
+export function has(key: string): boolean {
+  return readRaw(PREFIX + key) !== null;
+}
+
+/**
+ * M10: removes everything this app stored except the named keys. Used by the
+ * crash screen when the same crash keeps coming back, since bad stored data is
+ * the usual reason a restart does not help.
+ */
+export function clearStoredData(keep: readonly string[]): void {
+  const kept = new Set(keep.map((key) => PREFIX + key));
+  for (const key of [...memory.keys()]) {
+    if (key.startsWith(PREFIX) && !kept.has(key)) memory.delete(key);
+  }
+  if (!STORAGE_OK) return;
+  const doomed: string[] = [];
+  for (let i = 0; i < window.localStorage.length; i += 1) {
+    const key = window.localStorage.key(i);
+    if (key && key.startsWith(PREFIX) && !kept.has(key)) doomed.push(key);
+  }
+  for (const key of doomed) window.localStorage.removeItem(key);
 }
 
 /**
@@ -130,6 +165,12 @@ export function debouncedSave<T>(key: string, waitMs = 10_000): DebouncedWriter<
   const write = ((value: T) => {
     pending = value;
     hasPending = true;
+    /*
+     * L15: StrictMode runs an effect's cleanup and then the effect again, so
+     * a writer disposed in a cleanup was permanently dropped from the
+     * suspend-flush list while still in use. Writing re-registers it.
+     */
+    flushers.add(flush);
     if (timer === null) timer = setTimeout(flush, waitMs);
   }) as DebouncedWriter<T>;
 
@@ -167,18 +208,31 @@ export function migrateLegacyStorage(): void {
   if (!STORAGE_OK) return;
   if (load<number>('schemaVersion', 0) >= SCHEMA_VERSION) return;
 
+  /*
+   * L17: if the schemaVersion write below failed (storage full), this ran
+   * again on every launch and overwrote current data with the old legacy
+   * values. A legacy value now only fills a key that is still empty, current
+   * settings win over legacy ones, and each legacy key is removed once its
+   * value is safely stored — they used to be kept forever.
+   */
   for (const [oldKey, newKey] of Object.entries(LEGACY_KEYS)) {
     const raw = window.localStorage.getItem(oldKey);
     if (raw === null) continue;
+    if (has(newKey)) {
+      window.localStorage.removeItem(oldKey);
+      continue;
+    }
     // Old values were a mix of JSON and bare strings.
     const parsed = safeParse<unknown>(raw, raw);
-    save(newKey, parsed);
+    if (save(newKey, parsed)) window.localStorage.removeItem(oldKey);
   }
 
   const legacySettings: Record<string, unknown> = {};
+  const migratedSettingKeys: string[] = [];
   for (const [oldKey, newKey] of Object.entries(LEGACY_SETTINGS)) {
     const raw = window.localStorage.getItem(oldKey);
     if (raw === null) continue;
+    migratedSettingKeys.push(oldKey);
     if (raw === 'true' || raw === 'false') {
       legacySettings[newKey] = raw === 'true';
     } else {
@@ -187,8 +241,11 @@ export function migrateLegacyStorage(): void {
       legacySettings[newKey] = Number.isNaN(n) ? raw : n;
     }
   }
-  if (Object.keys(legacySettings).length > 0) {
-    save('settings', { ...load<object>('settings', {}), ...legacySettings });
+  if (migratedSettingKeys.length > 0) {
+    const merged = { ...legacySettings, ...load<object>('settings', {}) };
+    if (save('settings', merged)) {
+      for (const oldKey of migratedSettingKeys) window.localStorage.removeItem(oldKey);
+    }
   }
 
   save('schemaVersion', SCHEMA_VERSION);

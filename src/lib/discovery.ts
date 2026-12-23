@@ -18,7 +18,9 @@
  *   2. mDNS — the firmware already advertises _http._tcp with id/name/paired
  *      TXT records via MDNS.addServiceTxt(). This was implemented on the device
  *      and never used by the app.
- *   3. Sweep only the subnet this TV is actually on, bounded and abortable.
+ *   3. Sweep the subnet this TV is on (and those of sensors seen before),
+ *      bounded and abortable. When the TV's own address is hidden, one common
+ *      router subnet per pass, in turn.
  *   4. Manual IP entry, always available.
  */
 
@@ -32,8 +34,16 @@ export interface DiscoveryOptions {
   onFound: (sensor: SensorInfo) => void;
   /** Dotted-quad of this device on the LAN, when known. */
   localAddress?: string | undefined;
-  /** Hard ceiling on the number of hosts probed in the sweep phase. */
+  /** Hard ceiling on the number of hosts probed in each subnet. */
   maxSweepHosts?: number;
+  /** This TV's id, so firmware 7 can say whether a sensor is paired to it. */
+  tvId?: string;
+  /**
+   * How many discovery passes have run before this one. When the TV's own
+   * address is unknown, each pass sweeps the next of the common router subnets
+   * in turn rather than all three at once (E1).
+   */
+  pass?: number;
 }
 
 export { subnetOf };
@@ -56,6 +66,7 @@ async function probeKnownHostnames(
   known: SensorInfo[],
   signal: AbortSignal,
   onFound: (sensor: SensorInfo) => void,
+  tvId: string,
 ): Promise<boolean> {
   let found = false;
 
@@ -69,9 +80,9 @@ async function probeKnownHostnames(
 
       for (const target of candidates) {
         if (signal.aborted) return;
-        const result = await probeTarget(target, 1500, signal);
+        const result = await probeTarget(target, 1500, signal, tvId);
         if (result) {
-          onFound(sensorFromStatus(result.status, result.target));
+          onFound(sensorFromStatus(result.status, result.target, tvId));
           found = true;
           return;
         }
@@ -87,6 +98,7 @@ async function sweepSubnet(
   signal: AbortSignal,
   onFound: (sensor: SensorInfo) => void,
   budget: { remaining: number },
+  tvId: string,
 ): Promise<boolean> {
   let found = false;
   const hosts: number[] = [];
@@ -99,12 +111,12 @@ async function sweepSubnet(
     budget.remaining -= batch.length;
 
     const results = await Promise.all(
-      batch.map((host) => probeTarget(`${subnet}.${host}`, SWEEP_TIMEOUT_MS, signal)),
+      batch.map((host) => probeTarget(`${subnet}.${host}`, SWEEP_TIMEOUT_MS, signal, tvId)),
     );
 
     for (const result of results) {
       if (!result) continue;
-      onFound(sensorFromStatus(result.status, result.target));
+      onFound(sensorFromStatus(result.status, result.target, tvId));
       found = true;
     }
 
@@ -121,30 +133,49 @@ async function sweepSubnet(
  * instead of leaving them to land on stale state.
  */
 export async function discoverSensors(options: DiscoveryOptions): Promise<boolean> {
-  const { known, signal, onFound, localAddress, maxSweepHosts = 254 } = options;
+  const {
+    known,
+    signal,
+    onFound,
+    localAddress,
+    maxSweepHosts = 254,
+    tvId = '',
+    pass = 0,
+  } = options;
 
   if (signal.aborted) return false;
 
   // 1 + 2: known devices by hostname then cached IP.
   if (known.length > 0) {
-    const found = await probeKnownHostnames(known, signal, onFound);
+    const found = await probeKnownHostnames(known, signal, onFound, tvId);
     if (found || signal.aborted) return found;
   }
 
-  // 3: bounded sweep of our own subnet only.
-  const budget = { remaining: maxSweepHosts };
   const ownSubnet = localAddress ? subnetOf(localAddress) : null;
   const knownSubnets = known
     .map((sensor) => (sensor.ip ? subnetOf(sensor.ip) : null))
     .filter((value): value is string => value !== null);
+  const fallback = ownSubnet
+    ? []
+    : [FALLBACK_SUBNETS[pass % FALLBACK_SUBNETS.length] ?? FALLBACK_SUBNETS[0]];
 
-  const candidates = [
-    ...new Set([ownSubnet, ...knownSubnets, ...(ownSubnet ? [] : FALLBACK_SUBNETS)]),
-  ].filter((value): value is string => value !== null);
+  const candidates = [...new Set([ownSubnet, ...knownSubnets, ...fallback])].filter(
+    (value): value is string => typeof value === 'string',
+  );
 
+  /*
+   * 3: bounded sweeps.
+   *
+   * H8: one 254-host budget used to be shared by every candidate subnet, and
+   * the first one spent all of it. With the TV's own address hidden (as modern
+   * WebViews do) only 192.168.1.x was ever probed, so sensors on 192.168.0.x
+   * or 10.0.0.x routers were never found automatically. Each subnet now gets
+   * its own budget, and the common router subnets are taken in turn, one per
+   * pass, so every one is reached without tripling the traffic of a pass.
+   */
   for (const subnet of candidates) {
-    if (signal.aborted || budget.remaining <= 0) break;
-    const found = await sweepSubnet(subnet, signal, onFound, budget);
+    if (signal.aborted) break;
+    const found = await sweepSubnet(subnet, signal, onFound, { remaining: maxSweepHosts }, tvId);
     if (found) return true;
   }
 
@@ -157,7 +188,33 @@ export async function discoverSensors(options: DiscoveryOptions): Promise<boolea
  * Returns null on platforms that hide host candidates (mDNS-obfuscated ICE),
  * in which case the caller falls back to FALLBACK_SUBNETS.
  */
+/**
+ * E1: the answer is remembered. A WebView that hides the address will keep
+ * hiding it, so a failed lookup is not repeated for ten minutes, and a found
+ * address is reused for an hour instead of opening a fresh RTCPeerConnection
+ * on every discovery pass.
+ */
+let cachedAddress: { value: string | null; at: number } | null = null;
+const FOUND_TTL_MS = 60 * 60_000;
+const MISSING_TTL_MS = 10 * 60_000;
+
 export async function detectLocalAddress(timeoutMs = 1200): Promise<string | null> {
+  const now = Date.now();
+  if (cachedAddress) {
+    const ttl = cachedAddress.value ? FOUND_TTL_MS : MISSING_TTL_MS;
+    if (now - cachedAddress.at < ttl) return cachedAddress.value;
+  }
+  const value = await lookUpLocalAddress(timeoutMs);
+  cachedAddress = { value, at: Date.now() };
+  return value;
+}
+
+/** For tests: forget the remembered address. */
+export function resetLocalAddressCache(): void {
+  cachedAddress = null;
+}
+
+async function lookUpLocalAddress(timeoutMs: number): Promise<string | null> {
   if (typeof RTCPeerConnection === 'undefined') return null;
 
   return new Promise<string | null>((resolve) => {

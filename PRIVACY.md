@@ -28,7 +28,8 @@ None of this is transmitted anywhere. Uninstalling the app removes all of it.
 Location is used **only if you turn on the weather overlay**. When you do:
 
 - The device's approximate coordinates are read once, then refreshed every
-  15 minutes while the overlay is on.
+  15 minutes while the overlay is on. They are rounded to two decimal places
+  (about a kilometre) before they leave the TV.
 - Those coordinates are sent to two third-party services to retrieve local
   conditions and a place name:
   - **Open-Meteo** (`api.open-meteo.com`) — current weather
@@ -44,8 +45,10 @@ The app communicates with your ambient sensor over your local network using
 plaintext HTTP. Sensor readings — illuminance, colour temperature and motion —
 never leave your network.
 
-Discovery probes addresses on your own subnet to find the sensor. It does not
-contact addresses outside your local network for this purpose.
+Discovery probes addresses on your local network to find the sensor: your own
+subnet when the TV reports it, otherwise the common home-router ranges
+(192.168.1.x, 192.168.0.x and 10.0.0.x) in turn. It does not contact addresses
+outside private local ranges for this purpose.
 
 ## Artwork
 

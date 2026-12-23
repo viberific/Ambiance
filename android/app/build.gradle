@@ -18,8 +18,11 @@ android {
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
 
-        // versionCode is supplied by CI (github.run_number). Falls back to 1
-        // for local builds so developers are never blocked.
+        // versionCode is supplied by CI: release.yml sets it to
+        // github.run_number * 100 + github.run_attempt, so a re-run of the same
+        // release gets a higher code than the attempt before it (L55). Falls
+        // back to 1 for local builds so developers are never blocked. Never
+        // set it by hand: Android compares it, and it may only go up.
         versionCode System.getenv("ANDROID_VERSION_CODE") ? System.getenv("ANDROID_VERSION_CODE").toInteger() : 1
         versionName System.getenv("ANDROID_VERSION_NAME") ?: "1.0.0"
 
@@ -59,25 +62,55 @@ android {
         }
     }
 
-    // BUILD-02: fail fast and loudly rather than silently shipping an
-    // unsigned/debug-signed release artifact.
-    if (!hasReleaseSigning) {
-        gradle.taskGraph.whenReady { graph ->
-            if (graph.hasTask(":app:assembleRelease") || graph.hasTask(":app:bundleRelease")) {
-                logger.warn("WARNING: ANDROID_KEYSTORE_PATH is not set. The release artifact will NOT be signed.")
-            }
-        }
-    }
-
     packagingOptions {
         resources {
             excludes += ['META-INF/*.kotlin_module', 'META-INF/DEPENDENCIES', 'META-INF/LICENSE*']
         }
     }
 
+    // L54: lint used to report and carry on (abortOnError false), so nothing
+    // it found could ever stop a build. Errors now fail the build; warnings
+    // stay warnings. CI runs :app:lintDebug, and assembleRelease runs the
+    // fatal-only lintVitalRelease on its own because checkReleaseBuilds is on.
     lint {
-        abortOnError false
+        abortOnError true
+        warningsAsErrors false
         checkReleaseBuilds true
+    }
+}
+
+/*
+ * BUILD-02 / L53: a release build with no signing key used to log one warning
+ * and then produce an unsigned APK, which Android will not install as an update
+ * of anything. That is now a hard failure. CI, which only checks that the
+ * minified release COMPILES, opts out explicitly:
+ *
+ *   ./gradlew assembleRelease -PallowUnsignedRelease=true
+ *
+ * (or CI_UNSIGNED_OK=true in the environment). release.yml never does; it
+ * always has the key. See docs/RELEASING.md.
+ */
+def allowUnsignedRelease =
+    (project.findProperty("allowUnsignedRelease")?.toString() == "true") ||
+    (System.getenv("CI_UNSIGNED_OK") == "true")
+
+if (!hasReleaseSigning) {
+    def releaseOutputTasks = ["assembleRelease", "bundleRelease", "packageRelease", "installRelease"] as Set
+    gradle.taskGraph.whenReady { graph ->
+        def wantsRelease = graph.allTasks.any { t -> t.project == project && releaseOutputTasks.contains(t.name) }
+        if (!wantsRelease) {
+            return
+        }
+        if (allowUnsignedRelease) {
+            logger.warn("WARNING: ANDROID_KEYSTORE_PATH is not set, and allowUnsignedRelease is on. " +
+                "The release APK will NOT be signed and cannot be installed as an update.")
+        } else {
+            throw new GradleException(
+                "Refusing to build an unsigned release. ANDROID_KEYSTORE_PATH is not set or the file does not exist, " +
+                "and an unsigned APK cannot be installed as an update. Set the four ANDROID_* signing variables " +
+                "(docs/RELEASING.md), or pass -PallowUnsignedRelease=true if you only need to check that the " +
+                "release build compiles.")
+        }
     }
 }
 
@@ -93,6 +126,8 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation "androidx.core:core:$androidxCoreVersion"
+    // H7: WebViewAssetLoader serves the screensaver's files from an https origin.
+    implementation "androidx.webkit:webkit:$androidxWebkitVersion"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
@@ -101,12 +136,3 @@ dependencies {
 }
 
 apply from: 'capacitor.build.gradle'
-
-try {
-    def servicesJSON = file('google-services.json')
-    if (servicesJSON.text) {
-        apply plugin: 'com.google.gms.google-services'
-    }
-} catch(Exception e) {
-    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
-}

@@ -14,6 +14,40 @@ const UI_IDLE_MS = 5000;
  */
 const MENU_IDLE_MS = 60_000;
 
+/**
+ * E26: air-mouse remotes fire mousemove 60+ times a second. Each one used to
+ * restart a timer and set state. Pointer movement now counts at most this
+ * often; key presses always count.
+ */
+const POINTER_THROTTLE_MS = 250;
+/** The activity tick handed to the display logic only needs minute precision. */
+const ACTIVITY_TICK_MS = 10_000;
+
+/* ------------------------------------------------------------ Back claimers */
+
+/**
+ * M5/M6: something on screen (a slider being adjusted) can claim the next
+ * Back press, so Back cancels that adjustment instead of closing the menu
+ * underneath it. The most recently registered claimer goes first.
+ */
+type BackClaimer = () => boolean;
+const backClaimers: BackClaimer[] = [];
+
+export function claimBack(claimer: BackClaimer): () => void {
+  backClaimers.push(claimer);
+  return () => {
+    const index = backClaimers.lastIndexOf(claimer);
+    if (index !== -1) backClaimers.splice(index, 1);
+  };
+}
+
+function offerBack(): boolean {
+  for (let i = backClaimers.length - 1; i >= 0; i -= 1) {
+    if (backClaimers[i]?.()) return true;
+  }
+  return false;
+}
+
 export interface UseTvInputOptions {
   menuOpen: boolean;
   /** Suppresses navigation while a modal owns the screen. */
@@ -31,6 +65,12 @@ export interface UseTvInputResult {
   uiVisible: boolean;
   /** Call on any interaction inside the menu to postpone auto-close. */
   keepMenuAlive: () => void;
+  /**
+   * Bumps (at most every 10 s) whenever someone uses the remote. The display
+   * logic treats it as presence (M2, OLED dimming), so it has no listeners of
+   * its own (E26).
+   */
+  activityTick: number;
 }
 
 export function useTvInput(options: UseTvInputOptions): UseTvInputResult {
@@ -38,28 +78,50 @@ export function useTvInput(options: UseTvInputOptions): UseTvInputResult {
     options;
 
   const [uiVisible, setUiVisible] = useState(true);
+  const [activityTick, setActivityTick] = useState(0);
   const uiTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const menuTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastActivityTick = useRef(0);
 
   const handlers = useRef({ onCloseMenu, onCloseDialog, onOpenMenu, onPrevious, onNext });
   handlers.current = { onCloseMenu, onCloseDialog, onOpenMenu, onPrevious, onNext };
+  const dialogOpenRef = useRef(dialogOpen);
+  dialogOpenRef.current = dialogOpen;
 
   const showUi = useCallback(() => {
+    // Setting the same value is a no-op for React, so only the timer restarts.
     setUiVisible(true);
     if (uiTimer.current !== null) clearTimeout(uiTimer.current);
     uiTimer.current = setTimeout(() => {
       setUiVisible(false);
       uiTimer.current = null;
     }, UI_IDLE_MS);
+
+    const now = Date.now();
+    if (now - lastActivityTick.current >= ACTIVITY_TICK_MS) {
+      lastActivityTick.current = now;
+      setActivityTick((tick) => tick + 1);
+    }
   }, []);
 
   const keepMenuAlive = useCallback(() => {
     if (menuTimer.current !== null) clearTimeout(menuTimer.current);
     menuTimer.current = setTimeout(() => {
-      handlers.current.onCloseMenu();
       menuTimer.current = null;
+      /*
+       * M21: the menu used to close on its timer with a dialog still open on
+       * top of it, leaving the dialog floating over the artwork — and the next
+       * Back then exited the app. While a dialog is up the menu waits.
+       */
+      if (dialogOpenRef.current) {
+        keepMenuAliveRef.current();
+        return;
+      }
+      handlers.current.onCloseMenu();
     }, MENU_IDLE_MS);
   }, []);
+  const keepMenuAliveRef = useRef(keepMenuAlive);
+  keepMenuAliveRef.current = keepMenuAlive;
 
   /* ------------------------------------------------------- history / back key */
 
@@ -81,6 +143,11 @@ export function useTvInput(options: UseTvInputOptions): UseTvInputResult {
   useEffect(() => {
     const onPopState = () => {
       if (!menuOpen) return;
+      // M5/M6: a slider mid-adjustment takes this Back press to cancel it.
+      if (offerBack()) {
+        window.history.pushState({ ambientSettings: true }, '');
+        return;
+      }
       /*
        * WEB-51: with a dialog open, Back closed the menu underneath it and
        * left the dialog floating over the artwork. Back now dismisses the
@@ -101,7 +168,11 @@ export function useTvInput(options: UseTvInputOptions): UseTvInputResult {
   /* ------------------------------------------------------------- key handling */
 
   useEffect(() => {
+    let lastPointer = 0;
     const onPointer = () => {
+      const now = Date.now();
+      if (now - lastPointer < POINTER_THROTTLE_MS) return;
+      lastPointer = now;
       showUi();
       if (menuOpen) keepMenuAlive();
     };
@@ -120,6 +191,10 @@ export function useTvInput(options: UseTvInputOptions): UseTvInputResult {
       if (isTyping || dialogOpen) return;
 
       if (event.key === 'Escape' || event.key === 'Backspace' || event.key === 'BrowserBack') {
+        if (offerBack()) {
+          event.preventDefault();
+          return;
+        }
         if (menuOpen) {
           event.preventDefault();
           handlers.current.onCloseMenu();
@@ -165,7 +240,7 @@ export function useTvInput(options: UseTvInputOptions): UseTvInputResult {
     [],
   );
 
-  return { uiVisible, keepMenuAlive };
+  return { uiVisible, keepMenuAlive, activityTick };
 }
 
 /** Closes the menu and unwinds the history entry pushed when it opened. */

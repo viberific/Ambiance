@@ -1,5 +1,89 @@
 # Changelog
 
+## 1.1.0 — Bug and inefficiency pass (2026-12-23)
+
+Fixes every finding in the December 2026 bug and inefficiency report (116 bugs,
+37 inefficiencies). IDs below are the report's. Sensor firmware is now 7.0.0 and
+must be reflashed; the app still works with older firmware.
+
+### App updates (H1–H5)
+
+- Updates can install again: GitHub's `release-assets.githubusercontent.com`
+  download host is allowlisted in both `lib/updates.ts` and
+  `UpdateInstaller.java` (H1).
+- The TV no longer fetches `update.json`, which GitHub serves without CORS. The
+  release workflow writes the manifest into the release notes as a hidden
+  `ambient-update` line, and GitHub's own asset digest is checked as well. A
+  release with no checksum is refused (H2, L43).
+- The default update repository is `viberific/Ambiance`, and release builds
+  set it from the repository they run in (H3).
+- Granting "install unknown apps" now picks the download back up, and a
+  cancelled or failed install returns to a state you can retry (H4, H5).
+- The installer checks the APK's package name and signing certificate, cancels
+  cleanly, names each download, and deletes leftovers (L9, L43, L47, M23).
+
+### Other high-impact bugs
+
+- Local Albums works again: the WebChromeClient override that broke the file
+  picker is gone (H6, L27).
+- The screensaver loads the app through `WebViewAssetLoader` instead of a
+  `file://` page that could not run the bundle, keeps the screen bright and
+  re-reads settings when they change (H7, L45, L46, M9, E28).
+- Discovery gives every subnet its own budget and takes the common router
+  subnets in turn, so sensors on 192.168.0.x and 10.0.0.x are found (H8, E1).
+- Old TV WebViews (Chromium 87–98) get styled CSS again: a build step lowers
+  modern colour syntax and flattens `@layer` blocks (H9).
+- The screensaver card has its own settings section so it always fits (H10).
+- The D-pad can no longer leave a dialog (H11), and a sensor that shows as
+  active but unpaired can be paired with one press (H12).
+
+### Sensor firmware 7.0.0 (M18, M26–M33, L24, L61–L68, E11, E12, E36)
+
+Names keep non-ASCII characters; OTA rollback works; the setup portal has a WPA2
+key (printed on serial, shown on the admin page); writes need
+`Content-Type: application/json` (415) and at most 512 bytes (413); per-address
+login lockout; the paired TV id is no longer public; PBKDF2 password hashes with
+upgrade on next login; the LED is held off; the colour sensor is read directly
+with auto-ranging and reports `sensorOk`; the admin page stops polling when
+hidden. The mock sensor mirrors all of it.
+
+### Medium and low bugs
+
+Every M and L finding is fixed in the app, Android and workflow code, with the
+ID next to the change. Highlights: brightness and motion handling no longer
+treat a missing reading as darkness (M1–M3, M28, L11), warm and cool tints are
+both correct (M4, L29), Back cancels slider edits (M5, M6), crashes back off and
+offer a reset (M10, L40), forgetting and unpairing sensors stick (M11–M15),
+passwords with accents work (M16), sensor credentials are kept in the Android
+Keystore (L14), and the build and release workflows build, sign and number releases correctly (L52–L59).
+
+### Inefficiencies (E1–E37)
+
+Polling backs off and pauses while the app is hidden or the screensaver runs,
+the screensaver snapshot is written only when it changes, the main bundle is
+split and lazy-loaded, textures are pre-made seamless tiles instead of SVG
+noise filters, glass blur is lighter, weather calls are fewer and parallel, CI
+caches and skips work that a change cannot affect, and dead code is removed.
+
+### Partly fixed
+
+- **L36:** pressing a slider sets its value, but plain arrows still move focus
+  until the slider is selected, by design for the remote.
+- **L49:** plain HTTP is still allowed, because the sensor only speaks HTTP on
+  the local network; GitHub hosts are HTTPS-only.
+- **L64:** the firmware works around an Arduino core bug it cannot fix.
+- **E2, E18:** fewer texture layers and no scaling on blurred surfaces, but the
+  colour grade and fades remain.
+- **E6:** the main app polls every 30 seconds while the screensaver runs, which
+  the screensaver needs for live readings.
+
+### Tests
+
+New tests cover the sensor transport, discovery, storage migration, the sensor
+list, weather parsing, the update manifest and the legacy CSS step (145 tests).
+
+---
+
 ## 1.0.0 — Production readiness pass (2026-08-05)
 
 Every finding from the audit, in order, with where it was fixed.

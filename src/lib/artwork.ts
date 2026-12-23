@@ -161,27 +161,29 @@ export class LocalMediaLibrary {
 /* ------------------------------------------------- AND-15: screensaver URLs */
 
 /**
- * AND-15: the screensaver runs in a *second* WebView, on a `file://` origin,
- * with no Capacitor bridge. It cannot load any of the URLs the app itself uses:
+ * AND-15: the screensaver runs in a *second* WebView with no Capacitor bridge,
+ * on its own origin (H7: https://appassets.androidplatform.net, served from
+ * the APK by WebViewAssetLoader). It cannot load every URL the app uses:
  *
- *   - bundled art resolves to `https://localhost/assets/…` inside the app, and
- *     that host is served by Capacitor's local server *inside the app's own
- *     WebView only*. To the dream it is simply an unreachable address.
- *   - a local album is a `blob:` URL, which is scoped to the document that
- *     created it and is dead in any other document.
- *   - a `data:` URL would blow the 64 KB limit in saveDreamState, which
- *     silently discards the *entire* snapshot — so the clock, weather and
- *     brightness settings would be lost too, not just the picture.
- *
- * The result was a screensaver that framed an empty rectangle. Snapshots now
- * carry a path the dream can resolve against its own document, and anything
- * inherently unshareable is dropped so the dream falls back to bundled art.
+ *   - bundled art resolves to `https://localhost/assets/…` inside the app,
+ *     which only the app's own WebView can reach; it is sent as a
+ *     document-relative path instead.
+ *   - a local album is a `blob:` URL, dead in any other document; it is
+ *     dropped and the screensaver falls back to bundled art.
+ *   - L20: the build inlines small bundled SVGs as `data:` URLs, which were
+ *     dropped too, so the screensaver showed a *different* built-in picture.
+ *     A bundled picture is now sent by name (`bundled:<id>`) and looked up in
+ *     the screensaver's own copy of the bundle.
  */
+const BUNDLED_PREFIX = 'bundled:';
+
 export function portableArtworkUrl(url: string | null | undefined, origin: string): string | null {
   if (!url) return null;
+  const bundled = BUNDLED_ARTWORK.find((art) => art.url === url);
+  if (bundled) return `${BUNDLED_PREFIX}${bundled.id}`;
   if (url.startsWith('blob:') || url.startsWith('data:')) return null;
-  // Same-origin app assets become document-relative, so the dream resolves
-  // them against file:///android_asset/public/ instead of a dead https host.
+  // Same-origin app assets become document-relative, so the screensaver
+  // resolves them against its own document.
   if (origin && url.startsWith(`${origin}/`)) return url.slice(origin.length + 1);
   return url;
 }
@@ -189,6 +191,10 @@ export function portableArtworkUrl(url: string | null | undefined, origin: strin
 /** Inverse of {@link portableArtworkUrl}, applied inside the screensaver. */
 export function resolveArtworkUrl(url: string | null | undefined, base: string): string | null {
   if (!url) return null;
+  if (url.startsWith(BUNDLED_PREFIX)) {
+    const id = url.slice(BUNDLED_PREFIX.length);
+    return BUNDLED_ARTWORK.find((art) => art.id === id)?.url ?? null;
+  }
   // Already absolute (a remote https image); nothing to resolve.
   if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
   try {

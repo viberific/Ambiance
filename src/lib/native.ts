@@ -8,18 +8,23 @@
  */
 
 import { portableArtworkUrl, resolveArtworkUrl } from './artwork';
-import type { Telemetry } from './types';
 
 interface AmbientNativeBridge {
   saveDreamState(json: string): void;
   setKeepAwake(enabled: boolean): void;
-  isNativeHost(): boolean;
+  /** L14: Keystore-encrypted storage. */
+  putSecret?(name: string, value: string): boolean;
+  getSecret?(name: string): string;
   /** Opens the system screensaver picker. False when no such screen exists. */
   openScreensaverSettings?(): boolean;
   /** JSON-encoded ScreensaverStatus. */
   getScreensaverStatus?(): string;
   /** Selects this app's screensaver directly. False without the adb grant. */
   assignScreensaver?(): boolean;
+  /** L48: whether assignScreensaver() saved the TV's own choice to restore. */
+  canRestoreScreensaver?(): boolean;
+  /** L48: puts back the screensaver the TV had before assignScreensaver(). */
+  restoreScreensaver?(): boolean;
 
   /* --- over-the-air updates (see lib/updates.ts and UpdateInstaller.java) --- */
   getVersionName?(): string;
@@ -40,15 +45,18 @@ interface AmbientNativeBridge {
 declare global {
   interface Window {
     AmbientNative?: AmbientNativeBridge;
-    /** Injected by AmbientDreamService.injectDreamState before the app boots. */
-    __AMBIENT_DREAM_STATE__?: DreamState;
+    /**
+     * Injected by AmbientDreamService.injectDreamState once the page has
+     * loaded (onPageFinished), and again whenever the saved state changes, so
+     * the dream view may boot before it arrives and must listen for it (L60).
+     */
+    __AMBIENT_DREAM_STATE__?: unknown;
     __AMBIENT_DREAM_STATE_AT__?: number;
   }
 }
 
 /** The snapshot the screensaver renders from. */
 export interface DreamState {
-  telemetry: Telemetry;
   luminance: number;
   warmth: number;
   grainIntensity: number;
@@ -61,6 +69,11 @@ export interface DreamState {
   weatherLocation: string;
   artworkUrl: string | null;
   artworkTitle: string | null;
+  /**
+   * L7: true when the app itself had the screen blacked out (Black Mode in a
+   * dark room, or the sleep timer). The screensaver then stays black too.
+   */
+  blackout: boolean;
 }
 
 function bridge(): AmbientNativeBridge | null {
@@ -97,6 +110,30 @@ export function setKeepAwake(enabled: boolean): void {
     bridge()?.setKeepAwake(enabled);
   } catch {
     /* no-op off-device */
+  }
+}
+
+/** True when the TV can keep secrets encrypted (see SecretStore.java). */
+export function hasSecretStore(): boolean {
+  const target = bridge();
+  return Boolean(target?.putSecret && target?.getSecret);
+}
+
+/** L14: stores a secret encrypted on the TV. False when that is not possible. */
+export function putSecret(name: string, value: string): boolean {
+  try {
+    return bridge()?.putSecret?.(name, value) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** The stored secret, or '' when there is none. */
+export function getSecret(name: string): string {
+  try {
+    return bridge()?.getSecret?.(name) ?? '';
+  } catch {
+    return '';
   }
 }
 
@@ -180,6 +217,24 @@ export function assignScreensaver(): boolean {
   }
 }
 
+/** L48: true when the app changed the TV's screensaver and can put it back. */
+export function canRestoreScreensaver(): boolean {
+  try {
+    return bridge()?.canRestoreScreensaver?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** L48: undoes assignScreensaver(). True when the old choice was restored. */
+export function restoreScreensaver(): boolean {
+  try {
+    return bridge()?.restoreScreensaver?.() ?? false;
+  } catch {
+    return false;
+  }
+}
+
 /* ------------------------------------------------------------------ updates */
 
 /**
@@ -200,6 +255,15 @@ export interface UpdateStatus {
   error: string;
   versionName: string;
 }
+
+const UPDATE_STATES: readonly UpdateDownloadState[] = [
+  'idle',
+  'downloading',
+  'verifying',
+  'ready',
+  'installing',
+  'error',
+];
 
 export const IDLE_UPDATE_STATUS: UpdateStatus = {
   state: 'idle',
@@ -244,8 +308,12 @@ export function readUpdateStatus(): UpdateStatus {
 
   try {
     const parsed = JSON.parse(target.getUpdateStatus()) as Partial<UpdateStatus>;
+    // L22: the native side is a separate program; never trust its shape.
+    const state = UPDATE_STATES.includes(parsed.state as UpdateDownloadState)
+      ? (parsed.state as UpdateDownloadState)
+      : 'idle';
     return {
-      state: parsed.state ?? 'idle',
+      state,
       progress: typeof parsed.progress === 'number' ? parsed.progress : 0,
       error: typeof parsed.error === 'string' ? parsed.error : '',
       versionName: typeof parsed.versionName === 'string' ? parsed.versionName : '',
@@ -292,13 +360,47 @@ export function openInstallPermissionSettings(): void {
   }
 }
 
+const num = (value: unknown, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+const str = (value: unknown, fallback: string): string =>
+  typeof value === 'string' ? value : fallback;
+const strOrNull = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+
+/**
+ * L22: the snapshot was cast straight to DreamState. One written by an older
+ * version of the app has missing fields, which rendered as "undefined" or NaN.
+ * Every field is now checked and given a safe default.
+ */
+export function coerceDreamState(raw: unknown): DreamState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  return {
+    luminance: Math.min(100, Math.max(0, num(value.luminance, 100))),
+    warmth: Math.min(500, Math.max(-500, num(value.warmth, 0))),
+    grainIntensity: Math.min(100, Math.max(0, num(value.grainIntensity, 0))),
+    showClock: value.showClock !== false,
+    showWeather: value.showWeather === true,
+    overlayFont: str(value.overlayFont, 'serif'),
+    temperatureUnit: value.temperatureUnit === 'f' ? 'f' : 'c',
+    weatherTemp:
+      typeof value.weatherTemp === 'number' && Number.isFinite(value.weatherTemp)
+        ? value.weatherTemp
+        : null,
+    weatherCode: num(value.weatherCode, 0),
+    weatherLocation: str(value.weatherLocation, ''),
+    artworkUrl: strOrNull(value.artworkUrl),
+    artworkTitle: strOrNull(value.artworkTitle),
+    blackout: value.blackout === true,
+  };
+}
+
 export function readInjectedDreamState(): DreamState | null {
   if (typeof window === 'undefined') return null;
-  const state = window.__AMBIENT_DREAM_STATE__;
+  const state = coerceDreamState(window.__AMBIENT_DREAM_STATE__);
   if (!state) return null;
 
   // AND-15: the app published a document-relative path; resolve it against the
-  // dream's own document (file:///android_asset/public/index.html).
+  // screensaver's own document.
   const base = typeof document === 'undefined' ? '' : document.baseURI;
   return { ...state, artworkUrl: resolveArtworkUrl(state.artworkUrl, base) };
 }

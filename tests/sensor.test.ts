@@ -66,12 +66,15 @@ describe('sensor names', () => {
     expect(normaliseSensorName(once)).toBe(once);
   });
 
+  // L24: the repair only applies to names reported by firmware that caused the
+  // damage (before phase6); see tests/sensor-names.test.ts.
   it('repairs names damaged by older firmware', () => {
-    expect(displayName('Living Room - ambient tv - ambient tv sensor')).toBe('Living Room');
-    expect(displayName('New Sensor - ambient tv  - ambient tv sensor')).toBe('New Sensor');
-    expect(normaliseSensorName('Living Room - ambient tv - ambient tv sensor')).toBe(
-      'Living Room - ambient tv sensor',
-    );
+    const legacy = 'phase5-hardened-v1';
+    expect(displayName('Living Room - ambient tv - ambient tv sensor', legacy)).toBe('Living Room');
+    expect(displayName('New Sensor - ambient tv  - ambient tv sensor', legacy)).toBe('New Sensor');
+    expect(
+      normaliseSensorName(displayName('Living Room - ambient tv - ambient tv sensor', legacy)),
+    ).toBe('Living Room - ambient tv sensor');
   });
 
   it('leaves a short name that happens to end like the suffix alone', () => {

@@ -12,11 +12,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.WindowManager;
-import android.webkit.GeolocationPermissions;
 import android.webkit.JavascriptInterface;
-import android.webkit.WebChromeClient;
 
-import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
@@ -25,25 +22,27 @@ import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
 
-    private static final int GEOLOCATION_PERMISSION_REQUEST = 1001;
-
     /** AND-06: shared with AmbientDreamService so the screensaver can render
      *  real state instead of hardcoded defaults. */
     static final String DREAM_PREFS = "ambient_dream_state";
     static final String DREAM_STATE_KEY = "state_json";
     static final String DREAM_STATE_UPDATED_AT = "updated_at";
 
-    private GeolocationPermissions.Callback pendingGeoCallback;
-    private String pendingGeoOrigin;
-
     /** AND-11: over-the-air updates. See UpdateInstaller. */
     private UpdateInstaller updateInstaller;
+
+    /** L14: the sensor password, encrypted with a Keystore key. */
+    private SecretStore secretStore;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        updateInstaller = new UpdateInstaller(this);
+        // L47: one installer per process. A recreated activity (configuration
+        // change, or the launcher re-entering a singleTask activity) must not
+        // start a second download that writes the same file.
+        updateInstaller = UpdateInstaller.get(this);
+        secretStore = new SecretStore(this);
 
         if (getBridge() != null && getBridge().getWebView() != null) {
             // AND-06: expose a minimal, local-assets-only JS interface. The web
@@ -53,27 +52,29 @@ public class MainActivity extends BridgeActivity {
             // with the main app.
             getBridge().getWebView().addJavascriptInterface(new AmbientNativeBridge(), "AmbientNative");
 
-            getBridge().getWebView().setWebChromeClient(new WebChromeClient() {
-                @Override
-                public void onGeolocationPermissionsShowPrompt(String origin, GeolocationPermissions.Callback callback) {
-                    if (hasLocationPermission()) {
-                        callback.invoke(origin, true, false);
-                        return;
-                    }
-                    pendingGeoCallback = callback;
-                    pendingGeoOrigin = origin;
-                    ActivityCompat.requestPermissions(
-                        MainActivity.this,
-                        new String[]{Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION},
-                        GEOLOCATION_PERMISSION_REQUEST
-                    );
-                }
-            });
+            /*
+             * H6: this used to replace Capacitor's own WebChromeClient with a
+             * bare one just to answer location prompts. That threw away the
+             * file chooser (the Local Albums folder picker could never open),
+             * permission requests, console logging and full-screen views.
+             * Capacitor's BridgeWebChromeClient already asks Android for the
+             * location permission itself, so nothing replaces it now. This
+             * also removes L27 (location granted to any origin, and a second
+             * prompt stranding the first).
+             */
         }
 
         // AND-04: an ambient art display that lets the panel sleep is useless.
         // Default on; the web layer can turn it off via AmbientNative.setKeepAwake.
         applyKeepAwake(true);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        // H5: backing out of Android's installer returns here; offer the
+        // verified download again instead of a stuck "Follow the prompt".
+        if (updateInstaller != null) updateInstaller.onHostResumed();
     }
 
     private void applyKeepAwake(final boolean enabled) {
@@ -87,28 +88,6 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         });
-    }
-
-    private boolean hasLocationPermission() {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-            || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode != GEOLOCATION_PERMISSION_REQUEST || pendingGeoCallback == null) return;
-
-        boolean granted = false;
-        for (int result : grantResults) {
-            if (result == PackageManager.PERMISSION_GRANTED) {
-                granted = true;
-                break;
-            }
-        }
-        pendingGeoCallback.invoke(pendingGeoOrigin, granted, false);
-        pendingGeoCallback = null;
-        pendingGeoOrigin = null;
     }
 
     /*
@@ -145,7 +124,17 @@ public class MainActivity extends BridgeActivity {
     private static final String SCREENSAVER_COMPONENTS = "screensaver_components";
     private static final String SCREENSAVER_ENABLED = "screensaver_enabled";
     private static final String SCREENSAVER_ON_SLEEP = "screensaver_activate_on_sleep";
-    private static final String SCREENSAVER_ON_DOCK = "screensaver_activate_on_dock";
+
+    private static final String SCREENSAVER_BACKUP_PREFS = "ambient_screensaver_backup";
+    private static final String BACKUP_SAVED = "saved";
+    private static final String BACKUP_COMPONENTS = "components";
+    private static final String BACKUP_ENABLED = "enabled";
+    private static final String BACKUP_ON_SLEEP = "on_sleep";
+
+    /** -1 means the key was never set; leave it unset rather than invent a value. */
+    private static void restoreInt(ContentResolver cr, String key, int value) {
+        if (value >= 0) Settings.Secure.putInt(cr, key, value);
+    }
 
     private ComponentName dreamComponent() {
         return new ComponentName(this, AmbientDreamService.class);
@@ -190,6 +179,8 @@ public class MainActivity extends BridgeActivity {
         public void saveDreamState(String json) {
             if (json == null || json.length() > 64_000) return;
             SharedPreferences prefs = getSharedPreferences(DREAM_PREFS, MODE_PRIVATE);
+            // E7: the web layer only publishes when the picture changes, plus
+            // an hourly heartbeat, so every call here is a real write.
             prefs.edit()
                 .putString(DREAM_STATE_KEY, json)
                 .putLong(DREAM_STATE_UPDATED_AT, System.currentTimeMillis())
@@ -201,9 +192,16 @@ public class MainActivity extends BridgeActivity {
             applyKeepAwake(enabled);
         }
 
+        /** L14: encrypted storage for the sensor's admin password. */
         @JavascriptInterface
-        public boolean isNativeHost() {
-            return true;
+        public boolean putSecret(String name, String value) {
+            if (value != null && value.length() > 4096) return false;
+            return secretStore.put(name, value);
+        }
+
+        @JavascriptInterface
+        public String getSecret(String name) {
+            return secretStore.get(name);
         }
 
         /** AND-16: takes the user straight to the system screensaver picker. */
@@ -261,12 +259,55 @@ public class MainActivity extends BridgeActivity {
             if (!holdsWriteSecureSettings()) return false;
             try {
                 ContentResolver cr = getContentResolver();
+                /*
+                 * L48: this used to overwrite the screensaver list and force
+                 * activate-on-sleep and activate-on-dock, with no way back.
+                 * Now the previous values are remembered (once, so assigning
+                 * twice cannot overwrite the real original), only what is
+                 * needed for the screensaver to run is changed, and
+                 * restoreScreensaver() puts everything back.
+                 */
+                SharedPreferences prefs = getSharedPreferences(SCREENSAVER_BACKUP_PREFS, MODE_PRIVATE);
+                if (!prefs.getBoolean(BACKUP_SAVED, false)) {
+                    prefs.edit()
+                        .putString(BACKUP_COMPONENTS, Settings.Secure.getString(cr, SCREENSAVER_COMPONENTS))
+                        .putInt(BACKUP_ENABLED, Settings.Secure.getInt(cr, SCREENSAVER_ENABLED, -1))
+                        .putInt(BACKUP_ON_SLEEP, Settings.Secure.getInt(cr, SCREENSAVER_ON_SLEEP, -1))
+                        .putBoolean(BACKUP_SAVED, true)
+                        .apply();
+                }
                 Settings.Secure.putString(
                     cr, SCREENSAVER_COMPONENTS, dreamComponent().flattenToString());
                 Settings.Secure.putInt(cr, SCREENSAVER_ENABLED, 1);
+                // Without activate-on-sleep the screensaver never starts on a
+                // TV, so this one is still switched on. Dock is left alone.
                 Settings.Secure.putInt(cr, SCREENSAVER_ON_SLEEP, 1);
-                Settings.Secure.putInt(cr, SCREENSAVER_ON_DOCK, 1);
                 return isSelectedScreensaver();
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        /** L48: whether assignScreensaver() saved something to put back. */
+        @JavascriptInterface
+        public boolean canRestoreScreensaver() {
+            return holdsWriteSecureSettings()
+                && getSharedPreferences(SCREENSAVER_BACKUP_PREFS, MODE_PRIVATE).getBoolean(BACKUP_SAVED, false);
+        }
+
+        /** L48: undoes assignScreensaver(), restoring the TV's own choice. */
+        @JavascriptInterface
+        public boolean restoreScreensaver() {
+            if (!holdsWriteSecureSettings()) return false;
+            SharedPreferences prefs = getSharedPreferences(SCREENSAVER_BACKUP_PREFS, MODE_PRIVATE);
+            if (!prefs.getBoolean(BACKUP_SAVED, false)) return false;
+            try {
+                ContentResolver cr = getContentResolver();
+                Settings.Secure.putString(cr, SCREENSAVER_COMPONENTS, prefs.getString(BACKUP_COMPONENTS, ""));
+                restoreInt(cr, SCREENSAVER_ENABLED, prefs.getInt(BACKUP_ENABLED, -1));
+                restoreInt(cr, SCREENSAVER_ON_SLEEP, prefs.getInt(BACKUP_ON_SLEEP, -1));
+                prefs.edit().clear().apply();
+                return true;
             } catch (Exception e) {
                 return false;
             }

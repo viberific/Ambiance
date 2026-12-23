@@ -1,6 +1,6 @@
 package com.ambient.canvas.overlay;
 
-import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 import android.content.Context;
 
@@ -23,7 +23,13 @@ public class ExampleInstrumentedTest {
     @Test
     public void useAppContext() {
         Context appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
-        // debug builds carry the .debug applicationIdSuffix
-        assertEquals("com.ambient.canvas.overlay", appContext.getPackageName().replace(".debug", ""));
+        // Debug builds carry the ".debug" applicationIdSuffix; nothing else may
+        // differ. L52: the old template copy of this test in
+        // com.getcapacitor.myapp, which still expected "com.getcapacitor.app",
+        // has been deleted.
+        String pkg = appContext.getPackageName();
+        assertTrue(
+            "unexpected package " + pkg,
+            pkg.equals("com.ambient.canvas.overlay") || pkg.equals("com.ambient.canvas.overlay.debug"));
     }
 }

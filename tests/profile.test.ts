@@ -6,6 +6,7 @@ import {
   bucketWithHysteresis,
   clampWarmth,
   innateProfile,
+  sanitiseProfiles,
 } from '../src/lib/profile';
 
 describe('bucketWithHysteresis', () => {
@@ -94,5 +95,20 @@ describe('clampWarmth', () => {
   it('bounds the bipolar scale', () => {
     expect(clampWarmth(9999)).toBe(500);
     expect(clampWarmth(-9999)).toBe(-500);
+  });
+});
+
+describe('sanitiseProfiles (L13)', () => {
+  it('drops malformed entries and clamps the rest', () => {
+    expect(
+      sanitiseProfiles({
+        '20_3000': { luminance: 150, warmth: -900 },
+        '40_3000': { luminance: 'bright', warmth: 0 },
+        '60_3000': { luminance: Number.NaN, warmth: 0 },
+        nonsense: { luminance: 50, warmth: 0 },
+      }),
+    ).toEqual({ '20_3000': { luminance: 100, warmth: -500 } });
+    expect(sanitiseProfiles(null)).toEqual({});
+    expect(sanitiseProfiles([1, 2])).toEqual({});
   });
 });

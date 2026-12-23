@@ -43,6 +43,17 @@ export default [
       // See BUILD-09 above. tsc owns undefined-identifier checking.
       'no-undef': 'off',
 
+      // L71: the base rule does not understand types, enums or overloads, and
+      // running it beside the TypeScript version reports the same variable
+      // twice. Off here, explicitly, so a future preset cannot turn it back on.
+      'no-unused-vars': 'off',
+
+      // L71: the plugin was loaded but no rule was on. A file that exports a
+      // component AND something else (a hook, a helper) silently loses Fast
+      // Refresh, so every edit to it reloads the page and drops state. Constant
+      // exports are harmless, hence allowConstantExport.
+      'react-refresh/only-export-components': ['error', { allowConstantExport: true }],
+
       // WEB-04/WEB-06/WEB-12: every one of those bugs was a stale-closure or
       // missing-cleanup problem in a useEffect. This rule is the single highest
       // value lint rule for this codebase, so it is an error, not a warning.
@@ -56,6 +67,28 @@ export default [
       'no-console': ['warn', { allow: ['warn', 'error'] }],
       eqeqeq: ['error', 'always'],
       'no-alert': 'error', // WEB-17
+    },
+  },
+  {
+    /*
+     * L71: type-aware rules. A promise nobody awaits or catches fails silently,
+     * and an async function handed to something that expects a plain callback
+     * (onClick, setInterval, addEventListener) has its rejection swallowed.
+     * On a TV that runs unattended for weeks, a swallowed rejection is a
+     * feature that just stops working with nothing in any log. These rules
+     * need type information, so they run on src/ only, through the project
+     * service (it reads tsconfig.json, which already includes src/).
+     */
+    files: ['src/**/*.{ts,tsx}'],
+    languageOptions: {
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-floating-promises': 'error',
+      '@typescript-eslint/no-misused-promises': 'error',
     },
   },
   {

@@ -132,28 +132,33 @@ body {
  * WEB-23: most interactive elements had no visible focus state at all, which
  * makes D-pad navigation impossible — the user cannot see where they are. This
  * is the single most important accessibility fix for a remote-driven UI.
+ *
+ * M22: these rules used to sit outside any layer, which beats every Tailwind
+ * utility: every focused control was forced to a 0.35rem corner (round pills
+ * turned square) and lost its own shadow. In the base layer they are the
+ * default, and a component's own utilities win.
+ *
+ * E22: the halo used to be a 1.75rem blurred shadow, repainted on every D-pad
+ * move. It is now a crisp ring, which reads just as clearly from the sofa.
+ * Colours are written as rgb() rather than color-mix() so the halo also shows
+ * on the older TV WebViews that predate color-mix() (H9).
  */
-:where(button, [role='button'], input, select, [tabindex]):focus-visible {
-  outline: 0.1875rem solid var(--color-canvas-gold);
-  outline-offset: 0.1875rem;
-  border-radius: 0.35rem;
-}
+@layer base {
+  :where(button, [role='button'], input, select, [tabindex]):focus-visible {
+    outline: 0.1875rem solid var(--color-canvas-gold);
+    outline-offset: 0.1875rem;
+    border-radius: 0.35rem;
+  }
 
-/* Fallback for TV WebViews that predate :focus-visible. */
-.tv-focusable:focus {
-  outline: 0.1875rem solid var(--color-canvas-gold);
-  outline-offset: 0.1875rem;
-}
+  /* Fallback for TV WebViews that predate :focus-visible. */
+  .tv-focusable:focus {
+    outline: 0.1875rem solid var(--color-canvas-gold);
+    outline-offset: 0.1875rem;
+  }
 
-/*
- * WEB-40: on glass, a thin outline alone is easy to lose against a bright
- * painting. The focused control also gets a soft gold halo, so the eye finds
- * it from across the room before it has read a single label.
- */
-.tv-focusable:focus-visible {
-  box-shadow:
-    0 0 0 0.4375rem color-mix(in srgb, var(--color-canvas-gold) 16%, transparent),
-    0 0 1.75rem color-mix(in srgb, var(--color-canvas-gold) 22%, transparent);
+  .tv-focusable:focus-visible {
+    box-shadow: 0 0 0 0.4375rem rgb(212 205 164 / 0.2);
+  }
 }
 
 /*
@@ -173,17 +178,19 @@ body {
  * (there could be one or fifteen) and remote release notes. Both scroll inside
  * their own box, within the panel; the panel itself never scrolls.
  */
-.tv-scroll {
-  overflow-y: auto;
-  scrollbar-width: thin;
-  scrollbar-color: rgb(255 255 255 / 0.28) transparent;
-}
-.tv-scroll::-webkit-scrollbar {
-  width: 0.375rem;
-}
-.tv-scroll::-webkit-scrollbar-thumb {
-  background: rgb(255 255 255 / 0.28);
-  border-radius: 0.25rem;
+@layer components {
+  .tv-scroll {
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgb(255 255 255 / 0.28) transparent;
+  }
+  .tv-scroll::-webkit-scrollbar {
+    width: 0.375rem;
+  }
+  .tv-scroll::-webkit-scrollbar-thumb {
+    background: rgb(255 255 255 / 0.28);
+    border-radius: 0.25rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

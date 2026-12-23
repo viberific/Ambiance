@@ -102,9 +102,10 @@ Update** — no sideloading, no ADB, no computer in the room.
 git tag v1.4.0 && git push origin v1.4.0
 ```
 
-The release workflow builds a signed APK, publishes it with an `update.json`
-manifest carrying the build number and a SHA-256, and the TV verifies that
-checksum before handing the file to Android's own installer. Nothing installs
+The release workflow builds a signed APK and publishes it with a small manifest
+(the build number and a SHA-256) hidden in the release notes. The TV verifies that
+checksum, and the APK's signer, before handing the file to Android's own
+installer. Nothing installs
 unattended: the app offers, Android asks, a person confirms.
 
 Two things are load-bearing and easy to get wrong — every release must be signed
@@ -123,12 +124,15 @@ and a PIR motion sensor.
 | --- | --- |
 | I²C (SDA/SCL) | TCS34725 |
 | GPIO 27 | PIR motion output |
-| GPIO 14 | TCS34725 LED (driven very dim) |
+| GPIO 14 | TCS34725 LED (held low, LED off) |
 | GPIO 26 | Factory reset button to ground, hold 8s |
 
 ### First-time setup
 
-1. Power on. The sensor opens a Wi-Fi setup portal named **Ambient Setup**.
+1. Power on. The sensor opens a Wi-Fi setup portal named **Ambient Setup**,
+   protected by a WPA2 key that is printed on the serial console at boot. The
+   key is made once, survives a factory reset, and is also shown on the admin
+   page as **Setup Wi-Fi Key**.
 2. Join it from a phone and give it your home Wi-Fi credentials and a room name.
 3. It reboots onto your network and advertises itself over mDNS as
    `ambient-<mac>.local`.
@@ -144,21 +148,24 @@ and a PIR motion sensor.
 | --- | --- | --- | --- |
 | GET | `/api/status` | none | Live telemetry and device state. **This is the endpoint the app polls.** |
 | GET | `/ui` | none | Local admin page |
+| GET | `/api/setup-network` | basic | Setup portal name and WPA2 key |
 | POST | `/api/name` | basic | Rename |
 | POST | `/api/pair` | basic + rotated password | `409` if paired elsewhere |
 | POST | `/api/unpair` | basic + rotated password | |
 | POST | `/api/admin-password` | basic | Minimum 10 characters |
 | POST | `/api/factory-reset` | basic + rotated password | |
-| POST | `/api/ota` | basic + rotated password | Requires `X-Firmware-Version` and `X-Firmware-SHA256` |
+| POST | `/api/ota` | basic + rotated password | Requires `X-Firmware-Version` (a higher dotted version) and `X-Firmware-SHA256` |
 
-`GET /` redirects to `/ui`. Do not poll it for JSON.
+`GET /` redirects to `/ui`. Do not poll it for JSON. Every JSON write must send
+`Content-Type: application/json` (otherwise `415`) and a body of at most 512
+bytes (otherwise `413`); a write with nothing to say sends `{}`.
 
 ### Security boundary
 
 This device speaks **plaintext HTTP on your local network**. The admin password
 stops other devices on the LAN from reconfiguring it; it does not protect
 against anyone who can already capture that LAN's traffic. The password is
-stored as a salted SHA-256 hash, never in plaintext. Do not port-forward to this
+stored as a salted PBKDF2-HMAC-SHA256 hash, never in plaintext. Do not port-forward to this
 device or expose it to the internet.
 
 ---

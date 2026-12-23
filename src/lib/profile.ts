@@ -120,3 +120,22 @@ export function innateProfile(lux: number, kelvin: number): RoomProfile {
     warmth: clampWarmth(warmth),
   };
 }
+
+/**
+ * L13: learned profiles come back from storage unchecked. A single bad entry
+ * (from an older version, or a corrupted write) used to become NaN
+ * brightness, an invalid CSS filter and a full-brightness screen. Anything
+ * that is not two finite numbers is dropped; the rest is clamped.
+ */
+export function sanitiseProfiles(raw: unknown): Record<string, RoomProfile> {
+  const out: Record<string, RoomProfile> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^\d+_\d+$/.test(key) || !value || typeof value !== 'object') continue;
+    const entry = value as Record<string, unknown>;
+    if (typeof entry.luminance !== 'number' || !Number.isFinite(entry.luminance)) continue;
+    if (typeof entry.warmth !== 'number' || !Number.isFinite(entry.warmth)) continue;
+    out[key] = { luminance: clampLuminance(entry.luminance), warmth: clampWarmth(entry.warmth) };
+  }
+  return out;
+}

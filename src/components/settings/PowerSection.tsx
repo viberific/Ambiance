@@ -17,10 +17,8 @@ import {
   LABEL,
   cx,
 } from '../ui/styles';
-import { ScreensaverCard } from './ScreensaverCard';
-import { canOpenScreensaverSettings } from '../../lib/native';
 import { BRAND } from '../../lib/theme';
-import type { Settings } from '../../lib/settings';
+import { withCurrent, type Settings } from '../../lib/settings';
 
 const SENSITIVITY_CHOICES = [1, 3, 5, 10];
 const OLED_CHOICES = [5, 10, 30, 60];
@@ -115,8 +113,6 @@ export function PowerSection({ settings, setSetting, onInteract }: PowerSectionP
         </button>
       </div>
 
-      {canOpenScreensaverSettings() ? <ScreensaverCard onInteract={onInteract} /> : null}
-
       <div className="grid grid-cols-2 gap-8">
         <div>
           <div className={cx(LABEL, 'mb-2 flex items-center gap-2')}>
@@ -124,7 +120,7 @@ export function PowerSection({ settings, setSetting, onInteract }: PowerSectionP
             <SettingTooltip text="How many consecutive motion readings are needed before the display wakes." />
           </div>
           <div className="flex gap-2">
-            {SENSITIVITY_CHOICES.map((value) => (
+            {withCurrent(SENSITIVITY_CHOICES, settings.motionSensitivity).map((value) => (
               <button
                 key={value}
                 type="button"
@@ -147,7 +143,7 @@ export function PowerSection({ settings, setSetting, onInteract }: PowerSectionP
             <SettingTooltip text="Minutes of stillness before overlays dim, reducing burn-in risk." />
           </div>
           <div className="flex gap-2">
-            {OLED_CHOICES.map((minutes) => (
+            {withCurrent(OLED_CHOICES, settings.oledSaverMinutes).map((minutes) => (
               <button
                 key={minutes}
                 type="button"
