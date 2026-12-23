@@ -235,7 +235,6 @@ mbedtls_sha256_context otaSha256Ctx;
  * generated ones, which are fragile and differ between arduino-cli,
  * PlatformIO and the IDE.
  */
-extern "C" bool verifyRollbackLater();
 void sendCors();
 AuthResult checkAdminCredentials();
 bool requireAdminAuth();
@@ -1829,9 +1828,12 @@ void handleOtaFinish() {
 /*
  * M26: Arduino's start-up code marks a freshly installed image as good before
  * setup() even runs, unless this returns true, which left the health check
- * below with nothing to decide. The core declares it in C, hence extern "C".
+ * below with nothing to decide. The core already declares it with C linkage
+ * (esp32-hal.h), so this definition takes that linkage. Writing extern "C"
+ * here made Arduino's prototype generator give setup() and loop() C linkage
+ * too, which does not compile.
  */
-extern "C" bool verifyRollbackLater() {
+bool verifyRollbackLater() {
   return true;
 }
 
