@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  L50: this used to share the whole external storage root, the whole cache
+  directory and an ambient_media folder that nothing used. The only file the
+  app ever hands to another app is the downloaded update, so that is the only
+  folder exposed.
+-->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <external-path name="my_images" path="." />
-    <cache-path name="my_cache_images" path="." />
-    <files-path name="ambient_media" path="ambient_media/" />
     <!-- AND-11: where UpdateInstaller writes the downloaded APK. The system
          package installer reads it back through this provider; it is in
          internal storage, so nothing else on the TV can substitute it between

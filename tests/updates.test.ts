@@ -12,11 +12,15 @@ import { describe, expect, it } from 'vitest';
 import {
   buildUpdate,
   compareVersionNames,
+  describeCheckFailure,
+  digestSha256,
   formatBytes,
   isMissingRelease,
+  isRepoReleaseUrl,
   isSha256,
   isTrustedUpdateUrl,
   isUpgrade,
+  manifestFromNotes,
   parseRelease,
   trimNotes,
   versionParts,
@@ -37,13 +41,13 @@ function release(overrides: Record<string, unknown> = {}) {
       {
         name: 'ambient-canvas-1.4.0.apk',
         browser_download_url:
-          'https://github.com/blofstedt/Ambiance/releases/download/v1.4.0/ambient-canvas-1.4.0.apk',
+          'https://github.com/viberific/Ambiance/releases/download/v1.4.0/ambient-canvas-1.4.0.apk',
         size: 8 * 1024 * 1024,
       },
       {
         name: 'update.json',
         browser_download_url:
-          'https://github.com/blofstedt/Ambiance/releases/download/v1.4.0/update.json',
+          'https://github.com/viberific/Ambiance/releases/download/v1.4.0/update.json',
         size: 200,
       },
     ],
@@ -116,6 +120,8 @@ describe('isTrustedUpdateUrl', () => {
   it('accepts GitHub release download hosts over https', () => {
     expect(isTrustedUpdateUrl('https://github.com/o/r/releases/download/v1/a.apk')).toBe(true);
     expect(isTrustedUpdateUrl('https://objects.githubusercontent.com/x')).toBe(true);
+    // H1: where GitHub actually redirects release downloads today.
+    expect(isTrustedUpdateUrl('https://release-assets.githubusercontent.com/x')).toBe(true);
   });
 
   it('rejects plaintext, other hosts and lookalike domains', () => {
@@ -166,11 +172,37 @@ describe('buildUpdate', () => {
     });
   });
 
-  it('falls back to the tag name when there is no manifest', () => {
-    const update = buildUpdate(parseRelease(release())!, null);
+  it('refuses a release when no checksum is known from any source (L43)', () => {
+    expect(buildUpdate(parseRelease(release())!, null)).toBeNull();
+  });
+
+  it('reads the manifest hidden in the release notes (H2)', () => {
+    const body = `Fixed the crossfade.\n\n<!-- ambient-update ${JSON.stringify(MANIFEST)} -->`;
+    const update = buildUpdate(parseRelease(release({ body }))!);
+    expect(update).toMatchObject({ versionCode: 42, versionName: '1.4.0', sha256: DIGEST });
+    // The hidden comment never reaches the screen.
+    expect(update?.notes).toBe('Fixed the crossfade.');
+  });
+
+  it("falls back to GitHub's own asset digest and the tag name", () => {
+    const withDigest = release();
+    (withDigest.assets[0] as Record<string, unknown>).digest = `sha256:${'B'.repeat(64)}`;
+    const update = buildUpdate(parseRelease(withDigest)!);
+    expect(update?.sha256).toBe('b'.repeat(64));
     expect(update?.versionName).toBe('1.4.0');
     expect(update?.versionCode).toBe(0);
-    expect(update?.sha256).toBeNull();
+  });
+
+  it('refuses a release whose notes and GitHub digest disagree', () => {
+    const mixed = release();
+    (mixed.assets[0] as Record<string, unknown>).digest = `sha256:${'b'.repeat(64)}`;
+    expect(buildUpdate(parseRelease(mixed)!, MANIFEST)).toBeNull();
+  });
+
+  it("refuses an APK from another repository's releases (L43)", () => {
+    const parsed = parseRelease(release())!;
+    expect(buildUpdate(parsed, MANIFEST, 'viberific/Ambiance')).not.toBeNull();
+    expect(buildUpdate(parsed, MANIFEST, 'someone/else')).toBeNull();
   });
 
   it('refuses a manifest describing a different APK than the release carries', () => {
@@ -202,8 +234,43 @@ describe('buildUpdate', () => {
   });
 
   it('ignores a malformed checksum rather than trusting it', () => {
-    const update = buildUpdate(parseRelease(release())!, { ...MANIFEST, sha256: 'nope' });
-    expect(update?.sha256).toBeNull();
+    expect(buildUpdate(parseRelease(release())!, { ...MANIFEST, sha256: 'nope' })).toBeNull();
+  });
+});
+
+describe('manifestFromNotes', () => {
+  it('ignores notes without a manifest, or with a broken one', () => {
+    expect(manifestFromNotes('Just notes')).toBeNull();
+    expect(manifestFromNotes('<!-- ambient-update {not json} -->')).toBeNull();
+    expect(manifestFromNotes(null)).toBeNull();
+  });
+});
+
+describe('digestSha256', () => {
+  it('only accepts a sha256 digest', () => {
+    expect(digestSha256(`sha256:${DIGEST}`)).toBe(DIGEST);
+    expect(digestSha256(`sha512:${DIGEST}`)).toBeNull();
+    expect(digestSha256(null)).toBeNull();
+  });
+});
+
+describe('isRepoReleaseUrl', () => {
+  it('matches the repository case-insensitively and nothing else', () => {
+    const url = 'https://github.com/Viberific/Ambiance/releases/download/v1/a.apk';
+    expect(isRepoReleaseUrl(url, 'viberific/ambiance')).toBe(true);
+    expect(isRepoReleaseUrl(url, 'viberific/ambiance-fork')).toBe(false);
+    expect(
+      isRepoReleaseUrl('https://objects.githubusercontent.com/a.apk', 'viberific/ambiance'),
+    ).toBe(false);
+  });
+});
+
+describe('describeCheckFailure (L21)', () => {
+  it('names the rate limit instead of blaming the network', () => {
+    expect(describeCheckFailure('HTTP 403')).toMatch(/limiting/);
+    expect(describeCheckFailure('HTTP 502')).toMatch(/having trouble/);
+    expect(describeCheckFailure('Failed to fetch')).toMatch(/internet connection/);
+    expect(describeCheckFailure('', 'AbortError')).toMatch(/did not respond/);
   });
 });
 

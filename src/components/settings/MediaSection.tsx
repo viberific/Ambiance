@@ -17,7 +17,7 @@ import {
   TOGGLE_ON_SAGE,
   cx,
 } from '../ui/styles';
-import type { Settings } from '../../lib/settings';
+import { withCurrent, type Settings } from '../../lib/settings';
 
 const ROTATION_CHOICES = [5, 10, 30, 60];
 
@@ -74,7 +74,13 @@ export function MediaSection(props: MediaSectionProps) {
           type="button"
           aria-pressed={showingLocal}
           onClick={() => {
-            onPickLocalFolder();
+            /*
+             * L25: with an album already loaded but Curated showing, this used
+             * to make you pick the same folder again. It now switches straight
+             * back; pressing it while the album is showing picks a new folder.
+             */
+            if (localCount > 0 && !showingLocal) setSetting('imageSource', 'local');
+            else onPickLocalFolder();
             onInteract();
           }}
           className={sourceTile(showingLocal)}
@@ -105,7 +111,7 @@ export function MediaSection(props: MediaSectionProps) {
           </div>
 
           <div className="flex gap-2">
-            {ROTATION_CHOICES.map((minutes) => (
+            {withCurrent(ROTATION_CHOICES, settings.rotationMinutes).map((minutes) => (
               <button
                 key={minutes}
                 type="button"

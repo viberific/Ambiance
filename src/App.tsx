@@ -2,23 +2,40 @@
  * @file Composition root: wires hooks to components. Start here for "how it fits together".
  */
 
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Moon, Settings as SettingsIcon } from 'lucide-react';
 
 import { ArtworkCanvas } from './components/ArtworkCanvas';
-import { Dialog, useDialog } from './components/Dialog';
+import { Dialog } from './components/Dialog';
 import { Overlays } from './components/Overlays';
 import { SettingsPanel } from './components/SettingsPanel';
 import { GLASS_POPOVER, cx } from './components/ui/styles';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import { useArtRotation } from './hooks/useArtRotation';
+import { useDialog } from './hooks/useDialog';
 import { useDisplayState } from './hooks/useDisplayState';
 import { useDreamPublisher } from './hooks/useDreamPublisher';
 import { useSensorNetwork } from './hooks/useSensorNetwork';
 import { useSettings } from './hooks/useSettings';
 import { useTvInput, closeMenuWithHistory } from './hooks/useTvInput';
 import { useWeather } from './hooks/useWeather';
+import { setKeepAwake } from './lib/native';
 import { DEFAULT_ADMIN_USER } from './lib/sensor-utils';
+
+/** L32: how long a picture that failed to load stays before the next one. */
+const SKIP_BROKEN_ART_MS = 8_000;
+
+function usePageVisible(): boolean {
+  const [visible, setVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
+  );
+  useEffect(() => {
+    const onChange = () => setVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', onChange);
+    return () => document.removeEventListener('visibilitychange', onChange);
+  }, []);
+  return visible;
+}
 
 export default function App() {
   const { settings, set: setSetting } = useSettings();
@@ -30,35 +47,84 @@ export default function App() {
   const update = useAppUpdate();
 
   const connected = network.connection === 'connected';
+  const pageVisible = usePageVisible();
+
+  const closeSettings = useCallback(() => closeMenuWithHistory(setShowSettings), []);
+  const openSettings = useCallback(() => setShowSettings(true), []);
+
+  // Rotation is wired through refs so useTvInput can be created first: the
+  // display logic needs its activity signal.
+  const artNav = useRef({ previous: () => {}, next: () => {} });
+  const onPrevious = useCallback(() => artNav.current.previous(), []);
+  const onNext = useCallback(() => artNav.current.next(), []);
+
+  const { uiVisible, keepMenuAlive, activityTick } = useTvInput({
+    menuOpen: showSettings,
+    dialogOpen: dialog.request !== null,
+    onCloseMenu: closeSettings,
+    onCloseDialog: dialog.close,
+    onOpenMenu: openSettings,
+    onPrevious,
+    onNext,
+  });
 
   const display = useDisplayState({
     telemetry: network.telemetry,
     settings,
     settingsOpen: showSettings,
     connected,
+    sensorId: network.selectedSensorId || null,
+    activityTick,
+    subscribeSamples: network.subscribeSamples,
   });
 
   const art = useArtRotation({
     source: settings.imageSource,
     rotationMinutes: settings.rotationMinutes,
     isStatic: settings.isStatic,
-    paused: showSettings,
+    // E16 / E9: nothing rotates under the blackout or while another app is in front.
+    paused: showSettings || display.isScreenBlack || !pageVisible,
   });
+  artNav.current = { previous: art.previous, next: art.next };
+
+  /*
+   * E8: power-save sleep painted a black layer while the keep-awake flag
+   * stayed set, so the backlight stayed lit all night. While the screen is
+   * blacked out the flag is released, so the TV's own power saving can take
+   * over; it comes back the moment the picture does.
+   */
+  useEffect(() => {
+    setKeepAwake(settings.keepScreenAwake && !display.isScreenBlack);
+  }, [settings.keepScreenAwake, display.isScreenBlack]);
+
+  /*
+   * L25: a local album does not survive a restart (a documented gap), but the
+   * Local choice did, so Settings claimed Local with nothing loaded while the
+   * curated paintings showed. At start-up the choice is put back to Curated.
+   */
+  const startupSource = useRef(true);
+  useEffect(() => {
+    if (!startupSource.current) return;
+    startupSource.current = false;
+    if (settings.imageSource === 'local' && art.localCount === 0) {
+      setSetting('imageSource', 'curated');
+    }
+  }, [settings.imageSource, art.localCount, setSetting]);
+
+  /*
+   * L32: a picture that would not load used to stay as an error message for
+   * the whole rotation interval. It now moves on after a few seconds; the
+   * same picture is simply tried again when its turn comes round.
+   */
+  const [brokenArt, setBrokenArt] = useState<string | null>(null);
+  const currentUrl = art.current?.url ?? null;
+  useEffect(() => {
+    if (brokenArt === null || brokenArt !== currentUrl || art.list.length <= 1) return;
+    const timer = setTimeout(() => artNav.current.next(), SKIP_BROKEN_ART_MS);
+    return () => clearTimeout(timer);
+  }, [brokenArt, currentUrl, art.list.length]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  const closeSettings = useCallback(() => closeMenuWithHistory(setShowSettings), []);
-  const openSettings = useCallback(() => setShowSettings(true), []);
-
-  const { uiVisible, keepMenuAlive } = useTvInput({
-    menuOpen: showSettings,
-    dialogOpen: dialog.request !== null,
-    onCloseMenu: closeSettings,
-    onCloseDialog: dialog.close,
-    onOpenMenu: openSettings,
-    onPrevious: art.previous,
-    onNext: art.next,
-  });
 
   /* --------------------------------------------------------- local media I/O */
 
@@ -90,8 +156,13 @@ export default function App() {
       return;
     }
 
-    const allowed = await weather.requestPermission();
-    if (!allowed) {
+    /*
+     * M20: only a real denial stops weather from turning on. A timeout or a
+     * TV with no location provider used to be reported as "permission
+     * needed", which sent people to a setting that was already on.
+     */
+    const access = await weather.requestPermission();
+    if (access === 'denied') {
       setSetting('showWeather', false);
       dialog.notify(
         'Location needed',
@@ -118,7 +189,6 @@ export default function App() {
   useDreamPublisher(
     useMemo(
       () => ({
-        telemetry: network.telemetry,
         luminance: display.luminance,
         warmth: display.warmth,
         grainIntensity: settings.grainIntensity,
@@ -128,14 +198,17 @@ export default function App() {
         temperatureUnit: settings.temperatureUnit,
         weatherTemp: weather.temperatureC,
         weatherCode: weather.code,
-        weatherLocation: weather.label,
+        // L8: the place name only, never a status line such as "Locating…".
+        weatherLocation: weather.location,
         artworkUrl,
         artworkTitle,
+        // L7: a blacked-out screen stays black in the screensaver too.
+        blackout: display.isScreenBlack,
       }),
       [
-        network.telemetry,
         display.luminance,
         display.warmth,
+        display.isScreenBlack,
         settings.grainIntensity,
         settings.showClock,
         settings.showWeather,
@@ -143,7 +216,7 @@ export default function App() {
         settings.temperatureUnit,
         weather.temperatureC,
         weather.code,
-        weather.label,
+        weather.location,
         artworkUrl,
         artworkTitle,
       ],
@@ -152,29 +225,82 @@ export default function App() {
 
   /* ------------------------------------------------------------------- render */
 
+  /*
+   * E5/E27: this memo depended on the whole `network` object, which is new on
+   * every render, so it was rebuilt every second and every sensor row
+   * re-rendered with it. It now depends on the pieces it actually passes on,
+   * which only change when something in them does.
+   */
+  const {
+    sensors,
+    selectedSensorId,
+    tvId,
+    telemetry,
+    connection,
+    isScanning,
+    pendingRenames,
+    credentials,
+    rescan,
+    selectSensor,
+    forgetSensor,
+    rename,
+    pair,
+    unpair,
+    addManualSensor,
+    setCredentials,
+    changePassword,
+  } = network;
+  const onSetCredentials = useCallback(
+    (user: string, password: string) =>
+      setCredentials({ user: user || DEFAULT_ADMIN_USER, password }),
+    [setCredentials],
+  );
   const sensorPanel = useMemo(
     () => ({
-      sensors: network.sensors,
-      selectedSensorId: network.selectedSensorId,
-      tvId: network.tvId,
-      telemetry: network.telemetry,
-      connection: network.connection,
-      isScanning: network.isScanning,
-      pendingRenames: network.pendingRenames,
-      hasCredentials: network.credentials !== null,
-      onRescan: network.rescan,
-      onSelect: network.selectSensor,
-      onForget: network.forgetSensor,
-      onRename: network.rename,
-      onPair: network.pair,
-      onAddManual: network.addManualSensor,
-      onSetCredentials: (user: string, password: string) =>
-        network.setCredentials({ user: user || DEFAULT_ADMIN_USER, password }),
-      onChangePassword: network.changePassword,
+      sensors,
+      selectedSensorId,
+      tvId,
+      telemetry,
+      connection,
+      isScanning,
+      pendingRenames,
+      hasCredentials: credentials !== null,
+      onRescan: rescan,
+      onSelect: selectSensor,
+      onForget: forgetSensor,
+      onRename: rename,
+      onPair: pair,
+      onUnpair: unpair,
+      onAddManual: addManualSensor,
+      onSetCredentials,
+      onChangePassword: changePassword,
       showDialog: dialog.show,
     }),
-    [network, dialog.show],
+    [
+      sensors,
+      selectedSensorId,
+      tvId,
+      telemetry,
+      connection,
+      isScanning,
+      pendingRenames,
+      credentials,
+      rescan,
+      selectSensor,
+      forgetSensor,
+      rename,
+      pair,
+      unpair,
+      addManualSensor,
+      onSetCredentials,
+      changePassword,
+      dialog.show,
+    ],
   );
+
+  // E27: stable handlers, so the settings panel does not re-render with each tick.
+  const onPickLocalFolder = useCallback(() => fileInputRef.current?.click(), []);
+  const onToggleWeather = useCallback(() => void handleToggleWeather(), [handleToggleWeather]);
 
   return (
     <div className="relative flex h-screen w-full flex-col overflow-hidden bg-black font-sans text-canvas-parchment select-none">
@@ -183,6 +309,8 @@ export default function App() {
         luminance={display.luminance}
         warmth={display.warmth}
         grainIntensity={settings.grainIntensity}
+        instant={showSettings}
+        onLoadError={setBrokenArt}
       />
 
       {/* Power-save blackout */}
@@ -224,9 +352,9 @@ export default function App() {
         onCommitProfile={display.commitProfile}
         onInteract={keepMenuAlive}
         onClose={closeSettings}
-        onPickLocalFolder={() => fileInputRef.current?.click()}
+        onPickLocalFolder={onPickLocalFolder}
         localCount={art.localCount}
-        onToggleWeather={() => void handleToggleWeather()}
+        onToggleWeather={onToggleWeather}
         sensorPanel={sensorPanel}
         update={update}
       />
@@ -246,17 +374,30 @@ export default function App() {
         {...({ webkitdirectory: '' } as Record<string, string>)}
       />
 
+      {/*
+        L4: this used to sit under the blackout layer (z-40), so "Screen is
+        asleep" could never be seen, and while faded out the invisible button
+        could still be pressed and kept its place in the D-pad order. It now
+        sits above the blackout and leaves the focus order when hidden.
+        E18: the blurred pill no longer scales on focus; re-blurring the art
+        behind it on every frame of that animation is what cost frames.
+      */}
       <div
-        className={`absolute bottom-[4.75rem] left-1/2 z-30 flex -translate-x-1/2 flex-col items-center gap-5 transition-all duration-700 ${
-          showSettings || !uiVisible ? 'pointer-events-none translate-y-3 opacity-0' : 'opacity-100'
+        className={`absolute bottom-[4.75rem] left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-5 transition-[opacity,translate] duration-700 ${
+          showSettings || !uiVisible
+            ? 'pointer-events-none invisible translate-y-3 opacity-0'
+            : 'visible opacity-100'
         }`}
+        aria-hidden={showSettings || !uiVisible}
       >
         <button
           type="button"
+          data-focus-home
+          tabIndex={showSettings || !uiVisible ? -1 : 0}
           onClick={openSettings}
           className={cx(
             GLASS_POPOVER,
-            'tv-focusable pointer-events-auto flex items-center gap-4 rounded-full px-12 py-4 text-tv-xs tracking-[0.4em] text-canvas-parchment/85 uppercase transition-[background-color,color,transform] duration-300 hover:scale-105 hover:text-white focus-visible:scale-105 focus-visible:text-white',
+            'tv-focusable pointer-events-auto flex items-center gap-4 rounded-full px-12 py-4 text-tv-xs tracking-[0.4em] text-canvas-parchment/85 uppercase transition-[background-color,color] duration-300 hover:text-white focus-visible:text-white',
           )}
         >
           <SettingsIcon className="h-5 w-5 text-canvas-gold" aria-hidden="true" />
@@ -274,7 +415,7 @@ export default function App() {
         ) : null}
       </div>
 
-      <Dialog request={dialog.request} onClose={dialog.close} />
+      <Dialog request={dialog.request} onClose={dialog.close} overPanel={showSettings} />
     </div>
   );
 }

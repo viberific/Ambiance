@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   Image as ImageIcon,
+  MonitorPlay,
   Moon,
   Radio,
   SlidersHorizontal,
@@ -15,9 +16,11 @@ import {
 import { DisplaySection } from './settings/DisplaySection';
 import { MediaSection } from './settings/MediaSection';
 import { PowerSection } from './settings/PowerSection';
+import { ScreensaverCard } from './settings/ScreensaverCard';
 import { UpdatesSection } from './settings/UpdatesSection';
 import { SensorPanel, type SensorPanelProps } from './SensorPanel';
-import { GLASS_PANEL, cx } from './ui/styles';
+import { GLASS_PANEL, SECTION_HEADING, cx } from './ui/styles';
+import { canOpenScreensaverSettings } from '../lib/native';
 import type { Settings } from '../lib/settings';
 import type { UseAppUpdateResult } from '../hooks/useAppUpdate';
 
@@ -34,15 +37,26 @@ import type { UseAppUpdateResult } from '../hooks/useAppUpdate';
  * be sized generously and still never overflow.
  */
 
-const SECTIONS = [
+const ALL_SECTIONS = [
   { id: 'display', label: 'Display', Icon: SlidersHorizontal },
   { id: 'media', label: 'Media', Icon: ImageIcon },
   { id: 'power', label: 'Power', Icon: Moon },
+  /*
+   * H10: the screensaver card used to live in Power. It only appears on the
+   * TV (a browser has no screensaver), so the pane was sized in a browser
+   * without it — and on a real TV it pushed Motion Sensitivity and OLED Saver
+   * below the panel's edge. It is its own section now.
+   */
+  { id: 'screensaver', label: 'Screensaver', Icon: MonitorPlay },
   { id: 'sensors', label: 'Sensors', Icon: Radio },
   { id: 'updates', label: 'Updates', Icon: ArrowDownToLine },
 ] as const;
 
-type SectionId = (typeof SECTIONS)[number]['id'];
+type SectionId = (typeof ALL_SECTIONS)[number]['id'];
+
+const SECTIONS = ALL_SECTIONS.filter(
+  (section) => section.id !== 'screensaver' || canOpenScreensaverSettings(),
+);
 
 /*
  * Controls the D-pad can land on, in DOM order.
@@ -55,6 +69,9 @@ type SectionId = (typeof SECTIONS)[number]['id'];
  */
 const FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"]):not([role="note"])';
+
+const tabId = (id: SectionId) => `settings-tab-${id}`;
+const PANE_ID = 'settings-pane';
 
 const RAIL_ITEM =
   'tv-focusable flex items-center gap-3 rounded-xl border px-4 py-3 text-left text-tv-xs font-bold tracking-[0.2em] uppercase transition-colors duration-200';
@@ -175,6 +192,28 @@ export function SettingsPanel(props: SettingsPanelProps) {
    * already stops arrow keys while a slider is being adjusted, so this cannot
    * fire mid-adjustment either.
    */
+  /**
+   * L34: Tab used to walk out of the menu into the page behind it. It now
+   * cycles within the menu, as it does in a dialog.
+   */
+  const panelRef = useRef<HTMLDivElement>(null);
+  const trapTab = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'Tab') return;
+    const focusable = Array.from(
+      panelRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [],
+    ).filter((element) => element.offsetParent !== null);
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!first || !last) return;
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
   const onPaneKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowLeft') return;
     const target = event.target as HTMLElement;
@@ -190,6 +229,7 @@ export function SettingsPanel(props: SettingsPanelProps) {
     <div
       className="absolute inset-0 z-50 flex items-center justify-center p-8"
       onKeyDown={(event) => {
+        trapTab(event);
         if (event.key === 'Escape' || event.key === 'Backspace') {
           const target = event.target as HTMLElement;
           if (target.tagName === 'INPUT' && event.key === 'Backspace') return;
@@ -212,23 +252,25 @@ export function SettingsPanel(props: SettingsPanelProps) {
        * impossible rather than merely unnecessary.
        *
        * The height is measured: the tallest section (Power) needs 27.8rem
-       * including padding and the rail needs 25.1rem, so 29rem covers both with
-       * a little slack and the content fills the panel instead of huddling at
-       * the top. Sections shorter than that keep the same panel rather than
-       * making it resize as you move between them.
+       * including padding. H10: with the Screensaver section the rail holds
+       * six sections plus Close, about 28.5rem, so the panel is 31rem — the
+       * content fills it instead of huddling at the top, and no section is cut
+       * off on the TV. Sections shorter than that keep the same panel rather
+       * than making it resize as you move between them.
        *
        * Because every rem scales with the viewport (see --tv-scale in
-       * index.css), 29rem x 78rem resolves to at most 43% of viewport height
+       * index.css), 31rem x 78rem resolves to at most 46% of viewport height
        * and 65% of its width at *any* screen size or aspect ratio — it can
        * never overflow. The max- caps are belt and braces.
        */}
       <div
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
         aria-label="Ambient Canvas settings"
         className={cx(
           GLASS_PANEL,
-          'animate-dialog-panel relative grid h-[29rem] max-h-[90vh] w-[78rem] max-w-[94vw] grid-cols-[13rem_1fr] gap-10 overflow-hidden rounded-[2rem] p-10',
+          'animate-dialog-panel relative grid h-[31rem] max-h-[90vh] w-[78rem] max-w-[94vw] grid-cols-[13rem_1fr] gap-10 overflow-hidden rounded-[2rem] p-10',
         )}
       >
         <div
@@ -244,9 +286,11 @@ export function SettingsPanel(props: SettingsPanelProps) {
             return (
               <button
                 key={id}
+                id={tabId(id)}
                 type="button"
                 role="tab"
                 aria-selected={selected}
+                aria-controls={PANE_ID}
                 tabIndex={selected ? 0 : -1}
                 onClick={() => {
                   setActive(id);
@@ -288,6 +332,9 @@ export function SettingsPanel(props: SettingsPanelProps) {
         <div
           key={active}
           ref={paneRef}
+          id={PANE_ID}
+          role="tabpanel"
+          aria-labelledby={tabId(active)}
           // The negative margin and matching padding give focus rings room to
           // show; without it the clip cut them off on controls at the pane edge.
           className="animate-pane-in -m-4 min-w-0 overflow-hidden p-4"
@@ -319,6 +366,13 @@ export function SettingsPanel(props: SettingsPanelProps) {
 
           {active === 'power' ? (
             <PowerSection settings={settings} setSetting={setSetting} onInteract={onInteract} />
+          ) : null}
+
+          {active === 'screensaver' ? (
+            <section className="flex h-full min-h-0 flex-col gap-6">
+              <h3 className={SECTION_HEADING}>Screensaver</h3>
+              <ScreensaverCard onInteract={onInteract} />
+            </section>
           ) : null}
 
           {active === 'sensors' ? <SensorPanel {...sensorPanel} /> : null}

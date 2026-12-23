@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  M23: Android 11 and older. A downloaded update (up to 200 MB) is never worth
+  backing up, and on its own it is far past Auto Backup's 25 MB limit, which
+  makes the whole backup fail — settings and paired sensors included.
+-->
+<full-backup-content>
+    <exclude domain="file" path="updates/" />
+</full-backup-content>

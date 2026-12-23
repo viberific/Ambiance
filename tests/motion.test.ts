@@ -62,8 +62,12 @@ describe('MotionWindow', () => {
     window.push(false);
     window.push(false);
     window.push(true);
+    window.push(true);
     window.resize(2);
     expect(window.samples).toBe(2);
-    expect(window.isSustainedMotion).toBe(false);
+    // Only the newest two (both motion) may survive; keeping the oldest two
+    // would read as still.
+    expect(window.isSustainedMotion).toBe(true);
+    expect(window.isSustainedStill).toBe(false);
   });
 });

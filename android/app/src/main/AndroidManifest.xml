@@ -10,20 +10,15 @@
         android:name="android.hardware.touchscreen"
         android:required="false" />
 
-    <!-- AND-04: an always-on ambient art display must be able to hold the
-         screen awake. Without this the TV dimmed and slept on its own timer,
-         which defeats the entire purpose of the app. The actual FLAG_KEEP_
-         SCREEN_ON is applied at runtime and is user-toggleable (see
-         MainActivity + the "Keep Screen Awake" setting). -->
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
-
+    <!-- L51: WAKE_LOCK and CHANGE_WIFI_MULTICAST_STATE were removed. The
+         "Keep Screen Awake" setting uses FLAG_KEEP_SCREEN_ON, which needs no
+         permission, and sensor discovery probes known addresses over HTTP
+         rather than using multicast (see src/lib/discovery.ts). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <!-- Required for mDNS / NSD discovery of the ambient sensor (WEB-04). -->
-    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <!-- AND-11: over-the-air updates. This does NOT let the app install
          anything on its own — Android still shows its own installer and the
@@ -53,6 +48,8 @@
 
     <application
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:banner="@drawable/tv_banner"
         android:label="@string/app_name"
@@ -63,8 +60,8 @@
         <!-- AND-08: android:usesCleartextTraffic="true" was removed. It is
              redundant alongside networkSecurityConfig and, being the broader
              of the two, it silently overrode the per-domain rules. Cleartext
-             is now permitted ONLY for the local sensor, in
-             network_security_config.xml. -->
+             is permitted by network_security_config.xml, which pins every
+             off-LAN host the app contacts to HTTPS. -->
 
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"

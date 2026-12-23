@@ -118,3 +118,13 @@ export function loadSettings(): Settings {
 export function saveSettings(settings: Settings): void {
   save('settings', settings);
 }
+
+/**
+ * L39: settings accept any value in range (1-720 minutes), but the chips only
+ * offered four, so a stored value like 15 showed no chip selected at all. The
+ * current value now gets its own chip, in order, when it is not one of them.
+ */
+export function withCurrent(choices: readonly number[], current: number): number[] {
+  if (choices.includes(current)) return [...choices];
+  return [...choices, current].sort((a, b) => a - b);
+}

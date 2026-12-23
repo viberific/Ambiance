@@ -45,5 +45,7 @@
         <domain includeSubdomains="true">api.github.com</domain>
         <domain includeSubdomains="true">github.com</domain>
         <domain includeSubdomains="true">objects.githubusercontent.com</domain>
+        <!-- H1: GitHub's current host for release downloads. -->
+        <domain includeSubdomains="true">release-assets.githubusercontent.com</domain>
     </domain-config>
 </network-security-config>

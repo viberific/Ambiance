@@ -1,9 +1,8 @@
 /**
- * @file Settings > Power: turning the TV's screensaver on. VISUAL.
+ * @file Settings > Screensaver: turning the TV's screensaver on. VISUAL.
  */
 
-import { useState, type ReactNode } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Check, ChevronDown, MonitorPlay } from 'lucide-react';
 
 import { BUTTON, BUTTON_PRIMARY, cx } from '../ui/styles';
@@ -27,7 +26,13 @@ export interface ScreensaverCardProps {
 export function ScreensaverCard({ onInteract }: ScreensaverCardProps) {
   const screensaver = useScreensaverStatus();
   const [showHelp, setShowHelp] = useState(false);
-  const [failed, setFailed] = useState(false);
+  /** L38: what went wrong last, shown until the status changes or the next press. */
+  const [problem, setProblem] = useState<string | null>(null);
+
+  // L38: the failure message used to stay up for good, even after it was fixed.
+  useEffect(() => {
+    setProblem(null);
+  }, [screensaver.selected, screensaver.canAssign]);
 
   const packageName = screensaver.packageName || 'com.ambient.canvas.overlay';
 
@@ -58,18 +63,25 @@ export function ScreensaverCard({ onInteract }: ScreensaverCardProps) {
                 screensaver.selected ? 'text-canvas-sage' : 'text-canvas-gold',
               )}
             >
-              {screensaver.selected ? 'Screensaver Is On' : 'Use As Screensaver'}
+              {screensaver.selected
+                ? 'Screensaver Is On'
+                : screensaver.known
+                  ? 'Use As Screensaver'
+                  : 'Screensaver'}
             </p>
             <p className="max-w-xl text-tv-xs leading-relaxed text-white/65">
               {screensaver.selected
                 ? 'Your TV will bring Ambient Canvas back on its own whenever it goes idle.'
-                : screensaver.canAssign
-                  ? 'This TV has given Ambient Canvas permission to set itself. One press is all it takes.'
-                  : "Your TV decides which screensaver runs, so this is set once in the TV's own settings. Choose Ambient Canvas from the list that opens."}
+                : !screensaver.known
+                  ? /* L38: an unreadable setting used to show as "not selected". */
+                    "This TV does not let apps see which screensaver is chosen, so check it in the TV's own settings."
+                  : screensaver.canAssign
+                    ? 'This TV has given Ambient Canvas permission to set itself. One press is all it takes.'
+                    : "Your TV decides which screensaver runs, so this is set once in the TV's own settings. Choose Ambient Canvas from the list that opens."}
             </p>
-            {failed ? (
-              <p className="max-w-xl text-tv-xs leading-relaxed text-red-200/80">
-                The TV refused the change. Use the TV&rsquo;s own settings instead.
+            {problem ? (
+              <p className="max-w-xl text-tv-xs leading-relaxed text-red-200/80" role="status">
+                {problem}
               </p>
             ) : null}
           </div>
@@ -82,10 +94,30 @@ export function ScreensaverCard({ onInteract }: ScreensaverCardProps) {
               className={BUTTON_PRIMARY}
               onClick={() => {
                 onInteract();
-                setFailed(!screensaver.turnOn());
+                setProblem(
+                  screensaver.turnOn()
+                    ? null
+                    : 'The TV refused the change. Use the TV\u2019s own settings instead.',
+                );
               }}
             >
               Turn On Screensaver
+            </button>
+          ) : null}
+
+          {/* L48: the app's change to the TV's screensaver can be undone. */}
+          {screensaver.canRestore ? (
+            <button
+              type="button"
+              className={BUTTON}
+              onClick={() => {
+                onInteract();
+                setProblem(
+                  screensaver.restore() ? null : 'The TV would not take the old setting back.',
+                );
+              }}
+            >
+              Restore Previous
             </button>
           ) : null}
 
@@ -94,7 +126,13 @@ export function ScreensaverCard({ onInteract }: ScreensaverCardProps) {
             className={screensaver.selected || screensaver.canAssign ? BUTTON : BUTTON_PRIMARY}
             onClick={() => {
               onInteract();
-              openScreensaverSettings();
+              // L38: a TV with no such screen used to make this do nothing at all.
+              const opened = openScreensaverSettings();
+              setProblem(
+                opened
+                  ? null
+                  : 'This TV has no screensaver settings screen that apps can open. Look under Settings, then Display or System.',
+              );
               // The user is leaving for the system UI; pick up whatever they
               // chose when the TV hands focus back.
               screensaver.refresh();
@@ -123,30 +161,22 @@ export function ScreensaverCard({ onInteract }: ScreensaverCardProps) {
             It is not in my TV&rsquo;s list
           </button>
 
-          <AnimatePresence initial={false}>
-            {showHelp ? (
-              <motion.div
-                key="screensaver-help"
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                transition={{ duration: 0.35, ease: 'easeInOut' }}
-                className="overflow-hidden"
-              >
-                {/* WEB-25: this help block is ~22rem tall and expands inside a
-                  pane that no longer scrolls, so it gets its own bounded box
-                  rather than pushing the section off the bottom. */}
-                <div
-                  className="tv-scroll max-h-[18rem] rounded-2xl"
-                  tabIndex={0}
-                  role="region"
-                  aria-label="Screensaver setup instructions"
-                >
-                  <Instructions packageName={packageName} />
-                </div>
-              </motion.div>
-            ) : null}
-          </AnimatePresence>
+          {/*
+            E23/L41: this used to animate its height to "auto", which relays
+            the whole pane every frame and ignored the system's reduce-motion
+            setting. It now fades in (the global reduced-motion rule turns the
+            fade off). WEB-25: it keeps its own bounded scroll box.
+          */}
+          {showHelp ? (
+            <div
+              className="animate-dialog-backdrop tv-scroll max-h-[14rem] rounded-2xl"
+              tabIndex={0}
+              role="region"
+              aria-label="Screensaver setup instructions"
+            >
+              <Instructions packageName={packageName} />
+            </div>
+          ) : null}
         </>
       ) : null}
     </div>

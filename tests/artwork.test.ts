@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  BUNDLED_ARTWORK,
   LocalMediaLibrary,
   cssUrl,
   portableArtworkUrl,
@@ -61,12 +62,22 @@ describe('resolveArtworkUrl', () => {
     expect(resolveArtworkUrl(remote, BASE)).toBe(remote);
   });
 
-  it('round-trips a bundled asset', () => {
-    const original = 'https://localhost/assets/still-water-77aa.svg';
+  it('round-trips a same-origin asset as a relative path', () => {
+    const original = 'https://localhost/assets/photo-77aa.jpg';
     const portable = portableArtworkUrl(original, 'https://localhost');
     expect(resolveArtworkUrl(portable, BASE)).toBe(
-      'file:///android_asset/public/assets/still-water-77aa.svg',
+      'file:///android_asset/public/assets/photo-77aa.jpg',
     );
+  });
+
+  it('sends bundled pictures by name, whatever the build made their URL (L20)', () => {
+    // Real builds inline small SVGs as data: URLs; the old code dropped them.
+    for (const art of BUNDLED_ARTWORK) {
+      const portable = portableArtworkUrl(art.url, 'https://localhost');
+      expect(portable).toBe(`bundled:${art.id}`);
+      expect(resolveArtworkUrl(portable, BASE)).toBe(art.url);
+    }
+    expect(resolveArtworkUrl('bundled:nope', BASE)).toBeNull();
   });
 
   it('returns null rather than throwing on an unusable base', () => {

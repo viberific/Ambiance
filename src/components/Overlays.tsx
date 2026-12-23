@@ -16,7 +16,7 @@ import {
 import { formatTemperature, weatherIconFor } from '../lib/weather';
 import type { ConnectionState, OverlayFont, TemperatureUnit } from '../lib/types';
 
-export function overlayFontClass(font: OverlayFont): string {
+function overlayFontClass(font: OverlayFont): string {
   switch (font) {
     case 'serif':
       return 'font-serif';
@@ -31,7 +31,7 @@ export function overlayFontClass(font: OverlayFont): string {
   }
 }
 
-export function overlayFontStyle(font: OverlayFont): React.CSSProperties | undefined {
+function overlayFontStyle(font: OverlayFont): React.CSSProperties | undefined {
   return font === 'script' ? { fontFamily: 'var(--font-script)' } : undefined;
 }
 
@@ -94,38 +94,66 @@ export function Overlays(props: OverlaysProps) {
 
   const [time, setTime] = useState(() => new Date());
 
+  /*
+   * E20: the clock shows minutes, but re-rendered every second. It now wakes
+   * once a minute, just after the minute turns.
+   */
   useEffect(() => {
-    const timer = setInterval(() => setTime(new Date()), 1000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      const now = new Date();
+      const wait = 60_000 - (now.getSeconds() * 1000 + now.getMilliseconds()) + 50;
+      timer = setTimeout(() => {
+        setTime(new Date());
+        schedule();
+      }, wait);
+    };
+    schedule();
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+    };
   }, []);
 
   const fontClass = overlayFontClass(font);
   const fontStyle = overlayFontStyle(font);
   const dimClass = isOledDimmed ? 'opacity-20' : 'opacity-100';
+  /*
+   * E21: the big clock and temperature used drop-shadow filters, which redraw
+   * the whole glyph run through a blur. A text shadow looks the same here and
+   * costs far less.
+   */
+  const bigShadow = '[text-shadow:0_0.5rem_2rem_rgba(0,0,0,0.55)]';
+  const smallShadow = '[text-shadow:0_0.125rem_0.5rem_rgba(0,0,0,0.5)]';
 
   return (
     <div
-      className="pointer-events-none absolute top-0 left-0 z-30 flex w-full items-start justify-between p-14 transition-all duration-1000"
+      className="pointer-events-none absolute top-0 left-0 z-30 flex w-full items-start justify-between p-14 transition-opacity duration-1000"
       style={{ opacity: isScreenBlack ? 0 : 0.15 + overlayOpacity * 0.85 }}
     >
-      <div className={`transition-opacity duration-[3000ms] ${showClock ? dimClass : 'opacity-0'}`}>
+      <div>
         <div
-          className={`text-tv-clock leading-none tracking-tighter text-canvas-parchment drop-shadow-2xl ${fontClass}`}
-          style={fontStyle}
+          className={`transition-opacity duration-[3000ms] ${showClock ? dimClass : 'opacity-0'}`}
         >
-          {time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-        </div>
-        <div
-          className={`mt-4 text-tv-xs font-bold tracking-[0.3em] text-canvas-sage uppercase opacity-80 drop-shadow-md ${fontClass}`}
-          style={fontStyle}
-        >
-          {time.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' })}
+          <div
+            className={`text-tv-clock leading-none tracking-tighter text-canvas-parchment ${bigShadow} ${fontClass}`}
+            style={fontStyle}
+          >
+            {time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+          </div>
+          <div
+            className={`mt-4 text-tv-xs font-bold tracking-[0.3em] text-canvas-sage uppercase opacity-80 ${smallShadow} ${fontClass}`}
+            style={fontStyle}
+          >
+            {time.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' })}
+          </div>
         </div>
 
         {/*
           WEB-18: with no sensor the app used to render its seeded default
           telemetry as though it were live. The user had no way to tell an
           unpaired TV from a working one. This chip states it plainly.
+          M7: it used to sit inside the clock's wrapper, so hiding the clock
+          hid the warning too. It is now its own element.
         */}
         {!compact && connection !== 'connected' ? (
           <div className="mt-5 inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/25 px-4 py-2 text-tv-xs tracking-[0.22em] text-white/70 uppercase shadow-[inset_0_0.0625rem_0_rgba(255,255,255,0.1)]">
@@ -140,7 +168,7 @@ export function Overlays(props: OverlaysProps) {
       >
         <div className="flex flex-col items-end gap-2">
           <div
-            className={`text-tv-2xl leading-none tracking-tighter text-canvas-parchment drop-shadow-2xl ${fontClass}`}
+            className={`text-tv-2xl leading-none tracking-tighter text-canvas-parchment ${bigShadow} ${fontClass}`}
             style={fontStyle}
           >
             {formatTemperature(weatherTemp, unit)}
@@ -150,7 +178,7 @@ export function Overlays(props: OverlaysProps) {
           </div>
         </div>
         <div
-          className={`mt-4 max-w-[26rem] truncate text-tv-xs font-bold tracking-[0.3em] text-canvas-sage uppercase opacity-80 drop-shadow-md ${fontClass}`}
+          className={`mt-4 max-w-[26rem] truncate text-tv-xs font-bold tracking-[0.3em] text-canvas-sage uppercase opacity-80 ${smallShadow} ${fontClass}`}
           style={fontStyle}
         >
           {weatherLabel}

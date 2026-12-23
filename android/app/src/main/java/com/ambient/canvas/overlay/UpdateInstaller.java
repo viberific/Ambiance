@@ -2,6 +2,9 @@ package com.ambient.canvas.overlay;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
@@ -50,11 +53,19 @@ final class UpdateInstaller {
 
     private static final String TAG = "AmbientUpdate";
 
-    /** Mirrors ALLOWED_HOSTS in src/lib/updates.ts. Keep the two in step. */
+    /**
+     * Mirrors ALLOWED_HOSTS in src/lib/updates.ts. Keep the two in step.
+     *
+     * H1: GitHub now answers a release download with a redirect to
+     * release-assets.githubusercontent.com. That host was missing, so every
+     * download stopped at "Untrusted redirect target". objects.githubusercontent
+     * .com is kept for releases still served from the older host.
+     */
     private static final Set<String> ALLOWED_HOSTS = new HashSet<>(Arrays.asList(
         "github.com",
         "api.github.com",
-        "objects.githubusercontent.com"
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
     ));
 
     /** Mirrors MAX_APK_BYTES in src/lib/updates.ts. */
@@ -64,7 +75,19 @@ final class UpdateInstaller {
     private static final int READ_TIMEOUT_MS = 60_000;
     private static final int MAX_REDIRECTS = 5;
     private static final String UPDATE_DIR = "updates";
-    private static final String UPDATE_FILE = "ambient-canvas-update.apk";
+    private static final String UPDATE_FILE_PREFIX = "ambient-canvas-update-";
+
+    private static UpdateInstaller instance;
+
+    /**
+     * L47: one installer per process. MainActivity can be recreated while a
+     * download runs; a second instance would start a second worker writing
+     * the same file, and would report "idle" for a download still running.
+     */
+    static synchronized UpdateInstaller get(Context context) {
+        if (instance == null) instance = new UpdateInstaller(context);
+        return instance;
+    }
 
     private final Context context;
 
@@ -77,10 +100,23 @@ final class UpdateInstaller {
     private String versionName = "";
     private File downloaded;
     private Thread worker;
-    private volatile boolean cancelled;
+    /**
+     * L9: every download gets a number. Cancel bumps it, and a worker only
+     * reports while its number is still current, so a cancelled worker that
+     * is still winding down can neither block a new download nor overwrite
+     * the new one's state with a late error.
+     */
+    private int generation = 0;
 
-    UpdateInstaller(Context context) {
+    private UpdateInstaller(Context context) {
         this.context = context.getApplicationContext();
+        /*
+         * M23: a fresh process means any earlier download was either installed
+         * (the app restarted into the new version) or abandoned. Either way the
+         * file is dead weight — up to 200 MB that also pushed Auto Backup over
+         * its limit — so it goes now.
+         */
+        deleteAllDownloads();
     }
 
     /* ------------------------------------------------------------- status */
@@ -100,11 +136,20 @@ final class UpdateInstaller {
         }
     }
 
-    private void setState(String nextState, int nextProgress, String nextError) {
+    /** Updates the status only if `forGeneration` is still the current download. */
+    private boolean setState(int forGeneration, String nextState, int nextProgress, String nextError) {
         synchronized (lock) {
+            if (forGeneration != generation) return false;
             state = nextState;
             progress = nextProgress;
             error = nextError;
+            return true;
+        }
+    }
+
+    private boolean isCurrent(int forGeneration) {
+        synchronized (lock) {
+            return forGeneration == generation;
         }
     }
 
@@ -112,7 +157,15 @@ final class UpdateInstaller {
 
     void start(final String url, final String expectedSha256, final String version) {
         synchronized (lock) {
-            if (worker != null && worker.isAlive()) return;
+            // L9: only a LIVE download blocks a new one. A cancelled worker
+            // that has not exited yet belongs to an old generation.
+            if (worker != null && worker.isAlive()
+                && ("downloading".equals(state) || "verifying".equals(state))) {
+                return;
+            }
+
+            generation++;
+            final int mine = generation;
 
             if (!isTrustedUrl(url)) {
                 state = "error";
@@ -121,33 +174,69 @@ final class UpdateInstaller {
                 return;
             }
 
-            cancelled = false;
+            /*
+             * L43: the checksum used to be optional — with none, the APK was
+             * installed "on signature trust alone". Combined with H2 (the
+             * manifest never loading) that meant no checksum was ever checked.
+             * It is now required.
+             */
+            if (expectedSha256 == null || !expectedSha256.matches("[0-9a-fA-F]{64}")) {
+                state = "error";
+                progress = 0;
+                error = "This update has no checksum, so it was not downloaded.";
+                return;
+            }
+
             state = "downloading";
             progress = -1;
             error = "";
             versionName = version == null ? "" : version;
+            deleteQuietly(downloaded);
             downloaded = null;
 
             worker = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    download(url, expectedSha256);
+                    download(mine, url, expectedSha256);
                 }
-            }, "ambient-update");
+            }, "ambient-update-" + mine);
             worker.start();
         }
     }
 
     void cancel() {
-        cancelled = true;
         synchronized (lock) {
+            generation++;
+            if (worker != null) worker.interrupt();
+            deleteQuietly(downloaded);
+            downloaded = null;
             state = "idle";
             progress = 0;
             error = "";
         }
     }
 
-    private void download(String url, String expectedSha256) {
+    /**
+     * H5: called when the app comes back to the front. If the user backed out
+     * of Android's installer, the status was stuck on "installing" with every
+     * button disabled. The verified file is still there, so offer it again.
+     */
+    void onHostResumed() {
+        synchronized (lock) {
+            if (!"installing".equals(state)) return;
+            if (downloaded != null && downloaded.exists()) {
+                state = "ready";
+                progress = 100;
+                error = "";
+            } else {
+                state = "idle";
+                progress = 0;
+                error = "";
+            }
+        }
+    }
+
+    private void download(int mine, String url, String expectedSha256) {
         HttpURLConnection connection = null;
         File target = null;
 
@@ -156,25 +245,27 @@ final class UpdateInstaller {
 
             int status = connection.getResponseCode();
             if (status != HttpURLConnection.HTTP_OK) {
-                setState("error", 0, "The update server replied with an error (" + status + ").");
+                setState(mine, "error", 0, "The update server replied with an error (" + status + ").");
                 return;
             }
 
-            long expectedLength = connection.getContentLength();
+            long expectedLength = connection.getContentLengthLong();
             if (expectedLength > MAX_APK_BYTES) {
-                setState("error", 0, "That update is unexpectedly large and was not downloaded.");
+                setState(mine, "error", 0, "That update is unexpectedly large and was not downloaded.");
                 return;
             }
 
             File directory = new File(context.getFilesDir(), UPDATE_DIR);
             if (!directory.exists() && !directory.mkdirs()) {
-                setState("error", 0, "Could not create a place to save the update.");
+                setState(mine, "error", 0, "Could not create a place to save the update.");
                 return;
             }
-            target = new File(directory, UPDATE_FILE);
+            // L47: each download writes its own file, so two can never mix.
+            target = new File(directory, UPDATE_FILE_PREFIX + mine + ".apk");
 
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             long written = 0;
+            int lastReported = -2;
 
             InputStream input = connection.getInputStream();
             OutputStream output = new FileOutputStream(target);
@@ -182,7 +273,7 @@ final class UpdateInstaller {
                 byte[] buffer = new byte[64 * 1024];
                 int read;
                 while ((read = input.read(buffer)) != -1) {
-                    if (cancelled) {
+                    if (!isCurrent(mine) || Thread.currentThread().isInterrupted()) {
                         deleteQuietly(target);
                         return;
                     }
@@ -192,7 +283,7 @@ final class UpdateInstaller {
                     // to fill the TV's storage.
                     if (written > MAX_APK_BYTES) {
                         deleteQuietly(target);
-                        setState("error", 0, "That update is unexpectedly large and was not downloaded.");
+                        setState(mine, "error", 0, "That update is unexpectedly large and was not downloaded.");
                         return;
                     }
 
@@ -200,7 +291,11 @@ final class UpdateInstaller {
                     digest.update(buffer, 0, read);
 
                     if (expectedLength > 0) {
-                        setState("downloading", (int) ((written * 100L) / expectedLength), "");
+                        int percent = (int) ((written * 100L) / expectedLength);
+                        if (percent != lastReported) {
+                            lastReported = percent;
+                            setState(mine, "downloading", Math.min(percent, 99), "");
+                        }
                     }
                 }
                 output.flush();
@@ -209,31 +304,43 @@ final class UpdateInstaller {
                 closeQuietly(output);
             }
 
-            if (cancelled) {
+            if (!isCurrent(mine)) {
                 deleteQuietly(target);
                 return;
             }
 
-            setState("verifying", 100, "");
+            setState(mine, "verifying", 100, "");
 
             /*
              * The checksum is the only thing that ties these bytes to the build
              * the release actually published. A mismatch is a deleted file, not
-             * a warning — half a megabyte of the wrong APK is exactly what an
-             * installer must never be handed.
+             * a warning.
              */
             String actual = toHex(digest.digest());
-            if (expectedSha256 != null && expectedSha256.length() == 64) {
-                if (!actual.equalsIgnoreCase(expectedSha256)) {
-                    deleteQuietly(target);
-                    setState("error", 0, "The download did not arrive intact and was discarded.");
-                    return;
-                }
-            } else {
-                Log.w(TAG, "Release published no checksum; installing on signature trust alone.");
+            if (!actual.equalsIgnoreCase(expectedSha256)) {
+                deleteQuietly(target);
+                setState(mine, "error", 0, "The download did not arrive intact and was discarded.");
+                return;
+            }
+
+            /*
+             * L43: the checksum proves the bytes match the release; it does not
+             * prove the release is this app. Refuse an APK for another package,
+             * or one signed by a different key — Android would refuse it at the
+             * last step anyway, after the user had already been asked.
+             */
+            String identityProblem = checkPackageIdentity(target);
+            if (identityProblem != null) {
+                deleteQuietly(target);
+                setState(mine, "error", 0, identityProblem);
+                return;
             }
 
             synchronized (lock) {
+                if (mine != generation) {
+                    deleteQuietly(target);
+                    return;
+                }
                 downloaded = target;
                 state = "ready";
                 progress = 100;
@@ -242,10 +349,66 @@ final class UpdateInstaller {
         } catch (Exception e) {
             Log.w(TAG, "Update download failed", e);
             deleteQuietly(target);
-            setState("error", 0, "The download failed. Check the TV's internet connection.");
+            setState(mine, "error", 0, "The download failed. Check the TV's internet connection.");
         } finally {
             if (connection != null) connection.disconnect();
         }
+    }
+
+    /** Null when the APK is this app, signed by this app's key; otherwise the reason. */
+    @SuppressWarnings("deprecation")
+    private String checkPackageIdentity(File apk) {
+        PackageManager pm = context.getPackageManager();
+        int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+            ? PackageManager.GET_SIGNING_CERTIFICATES
+            : PackageManager.GET_SIGNATURES;
+
+        PackageInfo archive = pm.getPackageArchiveInfo(apk.getAbsolutePath(), flags);
+        if (archive == null) return "The download is not a valid app and was discarded.";
+        if (!context.getPackageName().equals(archive.packageName)) {
+            return "That update is for a different app and was discarded.";
+        }
+
+        try {
+            PackageInfo self = pm.getPackageInfo(context.getPackageName(), flags);
+            Set<String> ours = signerSet(self);
+            Set<String> theirs = signerSet(archive);
+            if (theirs.isEmpty() && flags != PackageManager.GET_SIGNATURES) {
+                // Some Android 9-12 builds leave signingInfo empty for an
+                // archive; the older flag still reads its certificates.
+                PackageInfo legacy = pm.getPackageArchiveInfo(
+                    apk.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+                if (legacy != null) theirs = signerSet(legacy);
+            }
+            if (ours.isEmpty() || theirs.isEmpty()) {
+                return "The update's signature could not be checked, so it was discarded.";
+            }
+            for (String signer : ours) {
+                if (theirs.contains(signer)) return null;
+            }
+            return "That update was signed by someone else and was discarded.";
+        } catch (Exception e) {
+            Log.w(TAG, "Could not compare signatures", e);
+            return "The update's signature could not be checked, so it was discarded.";
+        }
+    }
+
+    /** Hex of every signing certificate a package presents, including rotation history. */
+    @SuppressWarnings("deprecation")
+    private static Set<String> signerSet(PackageInfo info) {
+        Set<String> out = new HashSet<>();
+        Signature[] signatures = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && info.signingInfo != null) {
+            signatures = info.signingInfo.hasMultipleSigners()
+                ? info.signingInfo.getApkContentsSigners()
+                : info.signingInfo.getSigningCertificateHistory();
+        }
+        if (signatures == null) signatures = info.signatures;
+        if (signatures == null) return out;
+        for (Signature signature : signatures) {
+            if (signature != null) out.add(signature.toCharsString());
+        }
+        return out;
     }
 
     /**
@@ -298,8 +461,12 @@ final class UpdateInstaller {
         synchronized (lock) {
             apk = downloaded;
         }
+        int mine;
+        synchronized (lock) {
+            mine = generation;
+        }
         if (apk == null || !apk.exists()) {
-            setState("error", 0, "There is no downloaded update to install.");
+            setState(mine, "error", 0, "There is no downloaded update to install.");
             return;
         }
 
@@ -313,10 +480,10 @@ final class UpdateInstaller {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             context.startActivity(intent);
 
-            setState("installing", 100, "");
+            setState(mine, "installing", 100, "");
         } catch (Exception e) {
             Log.w(TAG, "Could not launch the package installer", e);
-            setState("error", 0, "Android would not open the installer for this update.");
+            setState(mine, "error", 0, "Android would not open the installer for this update.");
         }
     }
 
@@ -365,6 +532,13 @@ final class UpdateInstaller {
             out.append(Character.forDigit(b & 0xF, 16));
         }
         return out.toString();
+    }
+
+    private void deleteAllDownloads() {
+        File directory = new File(context.getFilesDir(), UPDATE_DIR);
+        File[] files = directory.listFiles();
+        if (files == null) return;
+        for (File file : files) deleteQuietly(file);
     }
 
     private static void deleteQuietly(File file) {

@@ -90,7 +90,11 @@ export function DisplaySection(props: DisplaySectionProps) {
           min={-500}
           max={500}
           step={50}
-          suffix="K"
+          // L29: this is a tint from cool to warm, not a colour temperature;
+          // "K" made it read as Kelvin next to the sensor's real 2700 K.
+          format={(value) =>
+            value === 0 ? 'Neutral' : value > 0 ? `Warm ${value / 5}` : `Cool ${-value / 5}`
+          }
           gradientClasses="bg-linear-to-r from-sky-300/50 via-white/10 to-orange-300/60"
           thumbColor={BRAND.warm}
           onChange={(value) => {

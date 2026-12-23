@@ -9,6 +9,12 @@ export interface Telemetry {
   /** Correlated colour temperature in Kelvin. 0 when the room is too dark to measure. */
   temp: number;
   motion: boolean;
+  /**
+   * M28: false when the sensor reports its colour sensor missing or failed.
+   * lux and temp are then 0 and mean "no reading", not a dark room. Absent
+   * (older firmware) means the reading is trusted.
+   */
+  lightKnown?: boolean;
 }
 
 /**
@@ -30,8 +36,8 @@ export interface SensorInfo {
   name: string;
   ip: string;
   hostname?: string;
-  lastSeen: number;
-  pairedTvId?: string;
+  /** Undefined when unpaired. PAIRED_ELSEWHERE when firmware 7 says "another TV". */
+  pairedTvId?: string | undefined;
   firmwareVersion?: string;
   /** Firmware still has the factory admin password; writes will be rejected with 428. */
   passwordNeedsChange?: boolean;
@@ -46,7 +52,13 @@ export interface SensorStatus {
   motion: boolean;
   hostname: string;
   paired: boolean;
-  pairedTvId: string;
+  /** Firmware before 7 only: the id of the TV it is paired to. */
+  pairedTvId?: string;
+  /** Firmware 7: true when paired to the TV whose id was sent as ?tvId=. */
+  pairedToThisTv?: boolean;
+  /** Firmware 7: false when the colour sensor is missing or failed (M28). */
+  sensorOk?: boolean;
+  passwordMaxLength?: number;
   firmwareVersion: string;
   authRequired: boolean;
   adminUser: string;
@@ -65,6 +77,8 @@ export interface SensorStatus {
 export type SensorCallOutcome =
   | 'ok'
   | 'unauthorized'
+  /** L26: a 401 when no password was sent at all — not a wrong password. */
+  | 'needs_password'
   | 'password_change_required'
   | 'already_paired_elsewhere'
   /** 429: five wrong passwords in a row; the firmware refuses writes for a minute. */

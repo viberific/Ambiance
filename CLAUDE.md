@@ -180,9 +180,12 @@ Do not undo them. `CHANGELOG.md` has the full history if you need the why.
 11. **Every release is signed with the same key.** Android refuses an update
     signed by a different certificate, and the only recovery is uninstalling —
     which loses every setting and paired sensor. See `docs/RELEASING.md`.
-12. **`versionCode` only ever goes up.** It comes from `github.run_number` and
-    is the value Android itself compares. Never set it by hand.
-13. **An APK is only installed if its SHA-256 matches the release manifest**, and
+12. **`versionCode` only ever goes up.** It is `github.run_number * 100 +
+    github.run_attempt`, so a re-run also gets a higher number, and it is the
+    value Android itself compares. Never set it by hand.
+13. **An APK is only installed if its SHA-256 matches the release manifest** (the
+    hidden `ambient-update` line in the release notes, or GitHub's own asset
+    digest; a release with neither is refused), and
     only from a host on the allowlist — re-checked at every redirect hop, in
     both `lib/updates.ts` and `UpdateInstaller.java`. Keep those two in step.
 14. **Use `useConstant`, never `useRef(new Thing())`.** useRef takes a value, not

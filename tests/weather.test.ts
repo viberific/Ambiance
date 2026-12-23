@@ -63,3 +63,34 @@ describe('shortLocationName', () => {
     expect(shortLocationName()).toBe('Unknown Location');
   });
 });
+
+describe('weather payload parsing', () => {
+  it('reads Open-Meteo current weather', async () => {
+    const { parseCurrentWeather } = await import('../src/lib/weather');
+    expect(
+      parseCurrentWeather({ current_weather: { temperature: -12.5, weathercode: 71 } }),
+    ).toEqual({
+      temperatureC: -12.5,
+      code: 71,
+    });
+    expect(parseCurrentWeather({ current_weather: { temperature: 'warm' } })).toBeNull();
+    expect(parseCurrentWeather({ error: true, reason: 'rate limited' })).toBeNull();
+    expect(parseCurrentWeather(null)).toBeNull();
+  });
+
+  it('reads a short place name from reverse geocoding', async () => {
+    const { parseLocationName } = await import('../src/lib/weather');
+    expect(
+      parseLocationName({ city: 'Calgary', principalSubdivisionCode: 'CA-AB', countryCode: 'CA' }),
+    ).toBe('Calgary, AB');
+    expect(parseLocationName({ locality: '', city: '' })).toBeNull();
+  });
+
+  it('rounds coordinates before they leave the TV (L60)', async () => {
+    const { approximate } = await import('../src/lib/weather');
+    expect(approximate({ latitude: 51.123456, longitude: -114.987654 })).toEqual({
+      latitude: 51.12,
+      longitude: -114.99,
+    });
+  });
+});

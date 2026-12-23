@@ -39,13 +39,43 @@ export interface ProbeResult {
   target: string;
 }
 
+/**
+ * The address that last answered, per sensor. Each sensor has up to three
+ * (its .local name, the bare name, its IP), and on the many TVs that cannot
+ * resolve .local names the first two always fail.
+ *
+ * E13: reads already started from the address that last worked, but writes
+ * (pair, rename, password) always started from the top of the list and waited
+ * out about 8 seconds of failed lookups first. Both now share this.
+ */
+const lastGoodTarget = new Map<string, string>();
+
+function sensorKey(sensor: Pick<SensorInfo, 'ip' | 'hostname'>): string {
+  return `${sensor.hostname ?? ''}|${sensor.ip}`;
+}
+
+/** The sensor's addresses, the one that last answered first. */
+export function orderedTargets(
+  sensor: Pick<SensorInfo, 'ip' | 'hostname'>,
+  preferred?: string,
+): string[] {
+  const targets = sensorTargets(sensor);
+  const best = preferred ?? lastGoodTarget.get(sensorKey(sensor));
+  if (best && targets.includes(best)) {
+    targets.splice(targets.indexOf(best), 1);
+    targets.unshift(best);
+  }
+  return targets;
+}
+
 /** Reads /api/status from a single host. */
 export async function probeTarget(
   target: string,
   timeoutMs = 1200,
   signal?: AbortSignal,
+  tvId?: string,
 ): Promise<ProbeResult | null> {
-  const result = await sensorRequest<SensorStatus>(statusUrl(target), {
+  const result = await sensorRequest<SensorStatus>(statusUrl(target, tvId), {
     timeoutMs,
     ...(signal ? { signal } : {}),
   });
@@ -59,15 +89,14 @@ export async function readSensor(
   timeoutMs = 1200,
   /** The address that answered last time, tried first. */
   preferred?: string,
+  tvId?: string,
 ): Promise<ProbeResult | null> {
-  const targets = sensorTargets(sensor);
-  if (preferred && targets.includes(preferred)) {
-    targets.splice(targets.indexOf(preferred), 1);
-    targets.unshift(preferred);
-  }
-  for (const target of targets) {
-    const result = await probeTarget(target, timeoutMs);
-    if (result) return result;
+  for (const target of orderedTargets(sensor, preferred)) {
+    const result = await probeTarget(target, timeoutMs, undefined, tvId);
+    if (result) {
+      lastGoodTarget.set(sensorKey(sensor), target);
+      return result;
+    }
   }
   return null;
 }
@@ -80,11 +109,12 @@ export async function readSensor(
  * pairSensor() and surfaced to the user as "unreachable", which sends people
  * chasing a network fault instead of entering a password.
  */
-function classify(status: number, ok: boolean): SensorCallOutcome {
+function classify(status: number, ok: boolean, sentCredentials: boolean): SensorCallOutcome {
   if (ok) return 'ok';
   switch (status) {
     case 401:
-      return 'unauthorized';
+      // L26: with no password sent there was nothing to reject.
+      return sentCredentials ? 'unauthorized' : 'needs_password';
     case 428:
       return 'password_change_required';
     case 409:
@@ -94,6 +124,8 @@ function classify(status: number, ok: boolean): SensorCallOutcome {
     case 429:
       return 'locked_out';
     case 400:
+    case 413: // firmware 7: body too large
+    case 415: // firmware 7: not sent as JSON
       return 'bad_request';
     case 0:
       return 'unreachable';
@@ -107,10 +139,17 @@ async function writeToSensor(
   path: string,
   body: unknown,
   credentials: SensorCredentials | null,
+  /**
+   * False for a write that must not be sent twice. L18: a password change
+   * that reached the sensor but timed out was sent again to the next address
+   * with the OLD password, came back 401, was reported as "rejected" and
+   * counted toward the lockout — while the new password was already active.
+   */
+  repeatable = true,
 ): Promise<SensorCallOutcome> {
   let lastOutcome: SensorCallOutcome = 'unreachable';
 
-  for (const target of sensorTargets(sensor)) {
+  for (const target of orderedTargets(sensor)) {
     const result = await sensorRequest(`http://${target}${path}`, {
       method: 'POST',
       body,
@@ -118,13 +157,19 @@ async function writeToSensor(
       timeoutMs: 4000,
     });
 
-    const outcome = classify(result.status, result.ok);
-    if (outcome === 'ok') return 'ok';
+    const outcome = classify(result.status, result.ok, credentials !== null);
+    if (outcome === 'ok') {
+      lastGoodTarget.set(sensorKey(sensor), target);
+      return 'ok';
+    }
 
     // A definitive answer from the device: stop trying other addresses, because
     // the problem is not connectivity.
     if (outcome !== 'unreachable') return outcome;
     lastOutcome = outcome;
+    // A timeout may mean the sensor got it; only a write that is safe to
+    // repeat goes on to the next address.
+    if (!repeatable && result.error === 'timeout') return 'unreachable';
   }
 
   return lastOutcome;
@@ -158,7 +203,13 @@ export function changeSensorPassword(
   newPassword: string,
   credentials: SensorCredentials | null,
 ): Promise<SensorCallOutcome> {
-  return writeToSensor(sensor, '/api/admin-password', { password: newPassword }, credentials);
+  return writeToSensor(
+    sensor,
+    '/api/admin-password',
+    { password: newPassword },
+    credentials,
+    false,
+  );
 }
 
 /** Human-readable, actionable text for each failure mode. */
@@ -168,6 +219,8 @@ export function describeOutcome(outcome: SensorCallOutcome): string {
       return 'Done.';
     case 'unauthorized':
       return 'The sensor rejected the admin password. Re-enter it under Set Password.';
+    case 'needs_password':
+      return 'This sensor needs its admin password. Enter it under Set Password.';
     case 'password_change_required':
       return 'This sensor still has its factory password. Set a new one before pairing.';
     case 'already_paired_elsewhere':

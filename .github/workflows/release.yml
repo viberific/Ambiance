@@ -4,16 +4,34 @@ name: Release
 # signed APK plus an update.json manifest to a GitHub Release; the TV reads that
 # release, compares versionCode, verifies the checksum and installs.
 #
-# TWO THINGS MATTER AND BOTH ARE EASY TO GET WRONG:
+# THREE THINGS MATTER AND ALL ARE EASY TO GET WRONG:
 #
 #   1. Every release must be signed with the SAME key. Android refuses to
 #      install an update signed by a different certificate — the user has to
 #      uninstall first, losing every setting and paired sensor. Lose the
 #      keystore and the update channel is finished for existing installs.
 #
-#   2. versionCode must only ever increase. github.run_number does that for
-#      free and never resets, which is why it is used instead of anything
-#      derived from the tag.
+#   2. versionCode must only ever increase. It is
+#          github.run_number * 100 + github.run_attempt
+#      run_number never resets and goes up by one per run; run_attempt goes up
+#      by one each time the same run is re-run. So a re-run gets a higher code
+#      than the attempt before it (L55: it used to reuse the same number, and a
+#      TV that had the first attempt was never offered the rebuild), and every
+#      later run is higher than every attempt of every earlier run. The switch
+#      from plain run_number is safe whether or not a release was ever
+#      published the old way: run N used to get N and now gets N*100+attempt,
+#      which is larger than any code an earlier run could have had.
+#
+#   3. A tag names exactly the commit that was built. The release is created
+#      with --target set to the commit this run checked out (M25: without it, a
+#      manual run tagged the default branch's head, which need not be what was
+#      built), and a run refuses to publish over a tag or a release that
+#      belongs to a different commit.
+#
+# L56: every action is pinned to a full commit SHA (release in the trailing
+# comment), and this job, which holds the signing key, uses as few of them as
+# possible: no SDK installer (the runner image already has the Android SDK)
+# and no Gradle cache (see "Set up Gradle").
 
 on:
   push:
@@ -30,29 +48,45 @@ on:
         default: false
         type: boolean
 
-permissions:
-  contents: write
+# L56: nothing by default; the job below asks for exactly what it needs.
+permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  # M25: one run per VERSION at a time, however it was started. This used to be
+  # keyed on github.ref, so a tag push (ref refs/tags/v1.4.0) and a manual run
+  # for 1.4.0 (ref main) ran side by side and could overwrite each other's
+  # assets. Both now resolve to "release-v1.4.0" and queue behind each other.
+  group: release-${{ github.event_name == 'push' && github.ref_name || (startsWith(inputs.version, 'v') && inputs.version || format('v{0}', inputs.version)) }}
   cancel-in-progress: false
 
 jobs:
   release:
     name: Build, sign and publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the tag and the release, upload assets
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
+      # L57: the workflow input reaches the script only through the
+      # environment, never pasted into the script text, so a version like
+      # `1.0"; curl ... #` is just a string that fails validation.
       - name: Resolve version
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          VERSION_INPUT: ${{ inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
           else
-            VERSION="${{ inputs.version }}"
-            VERSION="${VERSION#v}"
+            VERSION="${VERSION_INPUT#v}"
           fi
 
           # versionName has to be a plain dotted number; Android rejects the rest.
@@ -61,9 +95,57 @@ jobs:
             exit 1
           fi
 
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "version_code=${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-          echo "apk_name=ambient-canvas-$VERSION.apk" >> "$GITHUB_OUTPUT"
+          # L55: see point 2 at the top of this file.
+          if [ "$RUN_ATTEMPT" -ge 100 ]; then
+            echo "::error::Run attempt $RUN_ATTEMPT would overflow into the next run's build numbers. Start a new run instead of re-running this one."
+            exit 1
+          fi
+          VERSION_CODE=$(( RUN_NUMBER * 100 + RUN_ATTEMPT ))
+
+          # The commit actually checked out, which is what gets built, tagged
+          # and written into update.json.
+          BUILT_SHA="$(git rev-parse HEAD)"
+
+          {
+            echo "version=$VERSION"
+            echo "tag=v$VERSION"
+            echo "version_code=$VERSION_CODE"
+            echo "apk_name=ambient-canvas-$VERSION.apk"
+            echo "built_sha=$BUILT_SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $VERSION (versionCode $VERSION_CODE) from $BUILT_SHA"
+
+      # M25: fail in seconds, not after a ten-minute build, when the tag already
+      # names other code. Checked again just before publishing.
+      - name: Check the tag is free or already points here
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          BUILT_SHA: ${{ steps.version.outputs.built_sha }}
+        run: |
+          set -euo pipefail
+          # Prints the commit a tag points at (following annotated tags), or
+          # nothing if the tag does not exist.
+          tag_commit() {
+            local out type sha
+            if ! out="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$1" --jq '.object.type + " " + .object.sha' 2>&1)"; then
+              case "$out" in *"HTTP 404"*) return 0 ;; esac
+              echo "::error::Could not look up tag $1: $out" >&2
+              return 1
+            fi
+            type="${out%% *}"; sha="${out#* }"
+            while [ "$type" = "tag" ]; do
+              out="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object.type + " " + .object.sha')"
+              type="${out%% *}"; sha="${out#* }"
+            done
+            printf '%s\n' "$sha"
+          }
+
+          EXISTING="$(tag_commit "$TAG")"
+          if [ -n "$EXISTING" ] && [ "$EXISTING" != "$BUILT_SHA" ]; then
+            echo "::error::Tag $TAG already points at $EXISTING, but this run is building $BUILT_SHA. Publish a new version number instead; a published version must never change what it contains."
+            exit 1
+          fi
 
       - name: Fail early without signing material
         env:
@@ -74,30 +156,37 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
         with:
           distribution: temurin
           java-version: 21
 
       # ubuntu-latest now ships Gradle >= 9.6, which AGP 8.13 cannot run under.
       # Pin the CLI used to regenerate the wrapper JAR (same as ci.yml).
+      # The cache is off here on purpose: a signed release must be built from
+      # source, not from build-cache entries another workflow wrote.
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ac638b010cf58a27ee6c972d7336334ccaf61c96 # v4.4.1
         with:
           gradle-version: 8.14.3
-
-      - uses: android-actions/setup-android@v3
+          cache-disabled: true
 
       - run: npm ci
 
       # The same gates as CI. A release must never be the first place a failure
-      # is discovered.
+      # is discovered. This is also the step that builds dist/.
+      #
+      # H3: VITE_UPDATE_REPO is baked into the bundle, and is the repository the
+      # TV asks for new releases. Setting it to the repository this workflow is
+      # running in means an APK always checks the repo it was released from.
       - name: Verify
+        env:
+          VITE_UPDATE_REPO: ${{ github.repository }}
         run: npm run verify
 
       # BUILD-01: settings.gradle includes :capacitor-cordova-android-plugins,
@@ -106,8 +195,8 @@ jobs:
         run: npx cap sync android
 
       - name: Restore Gradle wrapper
+        working-directory: android
         run: |
-          cd android
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
             gradle wrapper --gradle-version 8.14.3
           fi
@@ -122,6 +211,7 @@ jobs:
           # could package or upload it.
           test -s "$RUNNER_TEMP/release.keystore"
 
+      # No -PallowUnsignedRelease here, ever: without the key this fails (L53).
       - name: Assemble signed release
         working-directory: android
         env:
@@ -133,12 +223,19 @@ jobs:
           ANDROID_VERSION_NAME: ${{ steps.version.outputs.version }}
         run: ./gradlew --no-daemon assembleRelease
 
+      - name: Remove the decoded keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+
       - name: Confirm the APK is actually signed
         run: |
+          set -euo pipefail
           APK=android/app/build/outputs/apk/release/app-release.apk
           test -f "$APK" || { echo "::error::No release APK was produced"; exit 1; }
 
-          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="$(find "$SDK/build-tools" -name apksigner | sort -V | tail -n 1)"
+          test -n "$APKSIGNER" || { echo "::error::apksigner not found under $SDK/build-tools"; exit 1; }
           # An unsigned or debug-signed APK is worse than a failed build: it
           # installs once and then can never be updated.
           "$APKSIGNER" verify --print-certs "$APK"
@@ -149,7 +246,9 @@ jobs:
           APK_NAME: ${{ steps.version.outputs.apk_name }}
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          BUILT_SHA: ${{ steps.version.outputs.built_sha }}
         run: |
+          set -euo pipefail
           mkdir -p release
           cp android/app/build/outputs/apk/release/app-release.apk "release/$APK_NAME"
 
@@ -165,7 +264,7 @@ jobs:
             "apkName": "$APK_NAME",
             "sha256": "$SHA",
             "sizeBytes": $SIZE,
-            "commit": "$GITHUB_SHA"
+            "commit": "$BUILT_SHA"
           }
           JSON
 
@@ -175,12 +274,47 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
           VERSION: ${{ steps.version.outputs.version }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          BUILT_SHA: ${{ steps.version.outputs.built_sha }}
           SHA256: ${{ steps.assets.outputs.sha256 }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          TAG="v$VERSION"
+          set -euo pipefail
+
+          # Same lookup as "Check the tag is free or already points here",
+          # repeated because a tag can be pushed while this run was building.
+          tag_commit() {
+            local out type sha
+            if ! out="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$1" --jq '.object.type + " " + .object.sha' 2>&1)"; then
+              case "$out" in *"HTTP 404"*) return 0 ;; esac
+              echo "::error::Could not look up tag $1: $out" >&2
+              return 1
+            fi
+            type="${out%% *}"; sha="${out#* }"
+            while [ "$type" = "tag" ]; do
+              out="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object.type + " " + .object.sha')"
+              type="${out%% *}"; sha="${out#* }"
+            done
+            printf '%s\n' "$sha"
+          }
+
+          EXISTING_TAG="$(tag_commit "$TAG")"
+          if [ -n "$EXISTING_TAG" ] && [ "$EXISTING_TAG" != "$BUILT_SHA" ]; then
+            echo "::error::Tag $TAG now points at $EXISTING_TAG, but this run built $BUILT_SHA. Nothing was published. Use a new version number."
+            exit 1
+          fi
+
+          # L55: the notes always carry the checksum of the APK uploaded by
+          # THIS run, including on a re-run, which replaces them.
+          #
+          # H2: the hidden ambient-update comment is what the TV actually reads.
+          # update.json is a separate download that GitHub serves without a
+          # CORS header, so the TV's WebView can never fetch it; the release
+          # notes arrive in the same API reply as the release itself. The TV
+          # strips HTML comments before showing the notes.
           NOTES=$(cat <<NOTE
           Ambient Canvas $VERSION (build $VERSION_CODE)
 
@@ -189,29 +323,62 @@ jobs:
           to be sideloaded.
 
           SHA-256: \`$SHA256\`
+
+          <!-- ambient-update {"versionCode":$VERSION_CODE,"versionName":"$VERSION","apkName":"$APK_NAME","sha256":"$SHA256"} -->
           NOTE
           )
 
-          FLAGS=""
-          if [ "$PRERELEASE" = "true" ]; then FLAGS="--prerelease"; fi
-
-          # Re-running a release must not fail on an existing tag.
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # The release exists and its tag points at the commit we built, so
+            # this is a re-run (or a tag push and a manual run of the same
+            # commit). Check what the existing assets were built from before
+            # replacing anything.
+            MANIFEST="$(gh release download "$TAG" --pattern update.json --output - 2>/dev/null || true)"
+            if [ -n "$MANIFEST" ]; then
+              OLD_COMMIT="$(printf '%s' "$MANIFEST" | jq -r '.commit // empty')"
+              OLD_CODE="$(printf '%s' "$MANIFEST" | jq -r '.versionCode // 0')"
+              if [ -n "$OLD_COMMIT" ] && [ "$OLD_COMMIT" != "$BUILT_SHA" ]; then
+                echo "::error::Release $TAG holds an APK built from $OLD_COMMIT; this run built $BUILT_SHA. Refusing to replace it. Use a new version number."
+                exit 1
+              fi
+              case "$OLD_CODE" in
+                '' | *[!0-9]*)
+                  echo "::error::Release $TAG has an unreadable versionCode ($OLD_CODE) in update.json. Refusing to replace it."
+                  exit 1
+                  ;;
+              esac
+              if [ "$OLD_CODE" -gt "$VERSION_CODE" ]; then
+                echo "::error::Release $TAG already offers build $OLD_CODE, higher than this run's $VERSION_CODE. Replacing it would lower versionCode. Nothing was published."
+                exit 1
+              fi
+            fi
+            # The APK sorts before update.json, so the manifest that names the
+            # new checksum is replaced last.
             gh release upload "$TAG" release/* --clobber
+            gh release edit "$TAG" --notes "$NOTES"
           else
+            FLAGS=()
+            if [ "$PRERELEASE" = "true" ]; then FLAGS+=(--prerelease); fi
             gh release create "$TAG" release/* \
+              --target "$BUILT_SHA" \
               --title "Ambient Canvas $VERSION" \
               --notes "$NOTES" \
-              $FLAGS
+              "${FLAGS[@]}"
           fi
 
       - name: Summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          SHA256: ${{ steps.assets.outputs.sha256 }}
+          BUILT_SHA: ${{ steps.version.outputs.built_sha }}
         run: |
           {
-            echo "## Released ${{ steps.version.outputs.version }}"
+            echo "## Released $VERSION"
             echo
-            echo "- versionCode \`${{ steps.version.outputs.version_code }}\`"
-            echo "- SHA-256 \`${{ steps.assets.outputs.sha256 }}\`"
+            echo "- versionCode \`$VERSION_CODE\`"
+            echo "- SHA-256 \`$SHA256\`"
+            echo "- Commit \`$BUILT_SHA\`"
             echo
             echo "Existing televisions will offer this update within a day, or"
             echo "immediately via Adjust Settings → Software Update → Check now."

@@ -172,7 +172,8 @@ export function UpdatesSection({ update, onInteract }: UpdatesSectionProps) {
             <p className="flex items-start gap-3 text-tv-xs leading-relaxed text-canvas-gold/80">
               <ShieldAlert className="mt-1 h-5 w-5 shrink-0" aria-hidden="true" />
               Android needs your permission before this app can install an update. Choose
-              &ldquo;Allow&rdquo; on the next screen, then start the download again.
+              &ldquo;Allow&rdquo; on the next screen, then press Back. The download starts by
+              itself.
             </p>
           ) : null}
         </div>
@@ -201,7 +202,9 @@ export function UpdatesSection({ update, onInteract }: UpdatesSectionProps) {
             >
               Install now
             </button>
-          ) : checkState === 'available' && status.state === 'idle' ? (
+          ) : checkState === 'available' &&
+            (status.state === 'idle' || status.state === 'error') ? (
+            /* H5: after a failed download this offers a retry instead of nothing. */
             <button
               type="button"
               className={BUTTON_PRIMARY}
@@ -210,7 +213,7 @@ export function UpdatesSection({ update, onInteract }: UpdatesSectionProps) {
                 onInteract();
               }}
             >
-              Download
+              {status.state === 'error' ? 'Try again' : 'Download'}
             </button>
           ) : null}
 

@@ -4,7 +4,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { DEFAULT_SETTINGS, loadSettings, saveSettings, type Settings } from '../lib/settings';
-import { setKeepAwake } from '../lib/native';
 
 export interface UseSettingsResult {
   settings: Settings;
@@ -52,20 +51,36 @@ export function useSettings(): UseSettingsResult {
     };
   }, [settings]);
 
-  // Flush on teardown so the last change is never lost.
+  /*
+   * Flush on teardown so the last change is never lost.
+   *
+   * L16: only pagehide used to flush, and Android TV usually kills a
+   * backgrounded app without one. Going to the background (visibility hidden)
+   * is the last moment the app is reliably alive, so it flushes then too —
+   * but only when a write is actually pending.
+   */
   useEffect(() => {
-    const flush = () => saveSettings(latest.current);
+    const flush = () => {
+      if (writeTimer.current !== null) {
+        clearTimeout(writeTimer.current);
+        writeTimer.current = null;
+      }
+      saveSettings(latest.current);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden' && writeTimer.current !== null) flush();
+    };
     window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
       flush();
     };
   }, []);
 
-  // AND-04: mirror the keep-awake preference into the native window flag.
-  useEffect(() => {
-    setKeepAwake(settings.keepScreenAwake);
-  }, [settings.keepScreenAwake]);
+  // AND-04: the keep-awake flag is mirrored to Android in App.tsx, because it
+  // also depends on whether the screen is blacked out (E8).
 
   const set = useCallback(<K extends keyof Settings>(key: K, value: Settings[K]) => {
     setSettings((previous) => (previous[key] === value ? previous : { ...previous, [key]: value }));

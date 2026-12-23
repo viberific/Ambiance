@@ -60,13 +60,19 @@ export function formatTemperature(celsius: number | null, unit: TemperatureUnit)
   return `${Math.round(celsius)}°C`;
 }
 
+/**
+ * L19: the label used to be "Calgary, CA-AB" (the raw ISO region code) or,
+ * when no region came back, just "Calgary" with the country lost. The region
+ * is now its short form ("AB"), and the country is used when there is none.
+ */
 export function shortLocationName(
   city?: string,
   subdivision?: string,
   countryCode?: string,
 ): string {
   const primary = (city ?? '').trim();
-  const secondary = (subdivision ?? countryCode ?? '').trim();
+  const region = (subdivision ?? '').trim().replace(/^[A-Z]{2}-/, '');
+  const secondary = region || (countryCode ?? '').trim();
   const full = [primary, secondary].filter(Boolean).join(', ');
   if (!full) return 'Unknown Location';
   if (full.length <= 22) return full;
@@ -84,21 +90,64 @@ export interface Coordinates {
   longitude: number;
 }
 
-export function getCurrentPosition(timeoutMs = 8000): Promise<Coordinates | null> {
+/** Why a location could not be found. */
+export type LocationFailure = 'denied' | 'unavailable' | 'timeout' | 'unsupported';
+
+export type PositionResult =
+  { ok: true; coords: Coordinates } | { ok: false; reason: LocationFailure };
+
+/**
+ * Coordinates rounded to two decimal places, about a kilometre. PRIVACY.md
+ * promises the weather services an approximate location (L60); the exact fix
+ * used to be sent as-is.
+ */
+export function approximate(coords: Coordinates): Coordinates {
+  const round = (value: number) => Math.round(value * 100) / 100;
+  return { latitude: round(coords.latitude), longitude: round(coords.longitude) };
+}
+
+/**
+ * M20: every failure used to be reported as "Location Access Denied". On a
+ * TV the usual failures are a timeout or no location provider at all, and the
+ * real reason is now kept.
+ */
+export function getPosition(timeoutMs = 8000, maximumAgeMs = 60 * 60_000): Promise<PositionResult> {
   if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
-    return Promise.resolve(null);
+    return Promise.resolve({ ok: false, reason: 'unsupported' });
   }
   return new Promise((resolve) => {
     navigator.geolocation.getCurrentPosition(
       (position) =>
         resolve({
-          latitude: position.coords.latitude,
-          longitude: position.coords.longitude,
+          ok: true,
+          coords: approximate({
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+          }),
         }),
-      () => resolve(null),
-      { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: 300_000 },
+      (error) =>
+        resolve({
+          ok: false,
+          reason: error.code === 1 ? 'denied' : error.code === 3 ? 'timeout' : 'unavailable',
+        }),
+      // E25: a TV does not move; an hour-old fix is as good as a new one.
+      { enableHighAccuracy: false, timeout: timeoutMs, maximumAge: maximumAgeMs },
     );
   });
+}
+
+/**
+ * M20: whether location is already granted, without asking. Null when the
+ * WebView cannot say (then asking is the only way to find out).
+ */
+export async function locationPermissionState(): Promise<PermissionState | null> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.permissions?.query) return null;
+    const status = await navigator.permissions.query({ name: 'geolocation' });
+    return status.state;
+  } catch {
+    return null;
+  }
 }
 
 async function fetchJson(url: string, timeoutMs: number): Promise<unknown | null> {
@@ -115,57 +164,70 @@ async function fetchJson(url: string, timeoutMs: number): Promise<unknown | null
   }
 }
 
-/**
- * WEB-11: the old code did
- *   setWeatherTemp(Math.round(data.current_weather.temperature));
- * with no guard, inside an async geolocation success callback. Any malformed or
- * rate-limited response threw a TypeError that no try/catch could reach —
- * the surrounding try only wrapped the synchronous call to getCurrentPosition.
- * It surfaced as an unhandled rejection and the overlay silently froze on stale
- * data.
- */
-export async function fetchWeather(coords: Coordinates): Promise<WeatherReading | null> {
-  const weatherUrl =
-    `https://api.open-meteo.com/v1/forecast?latitude=${coords.latitude}` +
-    `&longitude=${coords.longitude}&current_weather=true&temperature_unit=celsius`;
-
-  const payload = await fetchJson(weatherUrl, 8000);
+/** Parses an Open-Meteo current_weather payload. Null when it is unusable. */
+export function parseCurrentWeather(
+  payload: unknown,
+): { temperatureC: number; code: number } | null {
   if (!payload || typeof payload !== 'object') return null;
-
   const current = (payload as { current_weather?: unknown }).current_weather;
   if (!current || typeof current !== 'object') return null;
-
   const { temperature, weathercode } = current as Record<string, unknown>;
   if (typeof temperature !== 'number' || !Number.isFinite(temperature)) return null;
-
-  const location = await reverseGeocode(coords);
-
   return {
     temperatureC: temperature,
-    code: typeof weathercode === 'number' ? weathercode : 0,
-    location,
+    code: typeof weathercode === 'number' && Number.isFinite(weathercode) ? weathercode : 0,
   };
 }
 
-async function reverseGeocode(coords: Coordinates): Promise<string> {
-  const url =
-    `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${coords.latitude}` +
-    `&longitude=${coords.longitude}&localityLanguage=en`;
-
-  const payload = await fetchJson(url, 6000);
-  if (!payload || typeof payload !== 'object') return 'Location Found';
-
+/** Parses a BigDataCloud reverse-geocode payload into a short place name. */
+export function parseLocationName(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object') return null;
   const data = payload as Record<string, unknown>;
   const city = typeof data.city === 'string' && data.city ? data.city : undefined;
-  const locality = typeof data.locality === 'string' ? data.locality : undefined;
+  const locality = typeof data.locality === 'string' && data.locality ? data.locality : undefined;
   const subdivision =
-    typeof data.principalSubdivisionCode === 'string'
+    typeof data.principalSubdivisionCode === 'string' && data.principalSubdivisionCode
       ? data.principalSubdivisionCode
-      : typeof data.principalSubdivision === 'string'
+      : typeof data.principalSubdivision === 'string' && data.principalSubdivision
         ? data.principalSubdivision
         : undefined;
-  const country = typeof data.countryCode === 'string' ? data.countryCode : undefined;
+  const country =
+    typeof data.countryCode === 'string' && data.countryCode ? data.countryCode : undefined;
 
-  if (!city && !locality) return 'Unknown Location';
+  if (!city && !locality) return null;
   return shortLocationName(city ?? locality, subdivision, country);
+}
+
+/**
+ * WEB-11: the payload is validated; a malformed or rate-limited response
+ * returns null instead of throwing.
+ *
+ * E25: the place name is looked up only when the location has changed
+ * (`knownLocation` carries the last one), and when it is needed it is fetched
+ * at the same time as the weather rather than after it.
+ */
+export async function fetchWeather(
+  coords: Coordinates,
+  knownLocation: string | null = null,
+): Promise<WeatherReading | null> {
+  const { latitude, longitude } = approximate(coords);
+  const weatherUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${latitude}` +
+    `&longitude=${longitude}&current_weather=true&temperature_unit=celsius`;
+  const placeUrl =
+    `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${latitude}` +
+    `&longitude=${longitude}&localityLanguage=en`;
+
+  const [weatherPayload, placePayload] = await Promise.all([
+    fetchJson(weatherUrl, 8000),
+    knownLocation === null ? fetchJson(placeUrl, 6000) : Promise.resolve(null),
+  ]);
+
+  const weather = parseCurrentWeather(weatherPayload);
+  if (!weather) return null;
+
+  return {
+    ...weather,
+    location: knownLocation ?? parseLocationName(placePayload) ?? 'Unknown Location',
+  };
 }

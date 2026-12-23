@@ -9,6 +9,9 @@
       name="description"
       content="Ambient Canvas turns your TV into a piece of art that matches the light in your room."
     />
+    <!-- L44: the native bridge is visible to every frame, so the app allows no
+         frames or plugins at all. Scripts, images and fetches are untouched. -->
+    <meta http-equiv="Content-Security-Policy" content="frame-src 'none'; object-src 'none'" />
     <title>Ambient Canvas</title>
     <style>
       /* Paint black before the bundle parses so the TV never flashes white. */

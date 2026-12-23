@@ -3,9 +3,13 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import { defineConfig } from 'vite';
 
+import { legacyCss } from './tools/legacy-css.mjs';
+
 export default defineConfig(() => {
   return {
-    plugins: [react(), tailwindcss()],
+    // H9: legacyCss() makes Tailwind v4's output readable by the Chromium 87
+    // WebViews in older TVs. See tools/legacy-css.mjs.
+    plugins: [react(), tailwindcss(), legacyCss({ chrome: 87 })],
 
     /*
      * AND-06: assets must resolve relatively. AmbientDreamService loads the
@@ -40,17 +44,20 @@ export default defineConfig(() => {
        * 10/11-era TV WebViews still in the field.
        */
       target: ['chrome87', 'es2020'],
-      sourcemap: true,
+      /*
+       * E10: source maps were 2 MB against 0.44 MB of JavaScript, copied into
+       * every APK and update, and handed the full source to anyone who
+       * unzipped it. They are only useful while developing.
+       */
+      sourcemap: false,
       chunkSizeWarningLimit: 900,
-      rollupOptions: {
-        output: {
-          manualChunks: {
-            react: ['react', 'react-dom'],
-            motion: ['motion'],
-            icons: ['lucide-react'],
-          },
-        },
-      },
+      /*
+       * E31: manualChunks used to split react, motion and the icons out. The
+       * app is loaded from the APK's own files, so extra requests buy nothing,
+       * and the react chunk was 3.9 KB while react-dom stayed in the main one.
+       * Vite's default splitting is used instead; the screensaver and the app
+       * are still separate chunks because main.tsx imports each lazily (E28).
+       */
     },
 
     server: {

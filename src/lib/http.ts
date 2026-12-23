@@ -27,6 +27,11 @@ export interface HttpResult<T = unknown> {
   ok: boolean;
   status: number;
   data: T | null;
+  /**
+   * Why there was no answer: 'timeout' (the deadline passed — the request may
+   * still have reached the sensor), 'aborted' (the caller cancelled) or a
+   * network error message (the request never got through).
+   */
   error?: string;
 }
 
@@ -48,25 +53,35 @@ function isNative(): boolean {
   }
 }
 
-/** RFC 7617 Basic credentials. btoa is fine here: sensor passwords are ASCII. */
-function basicAuthHeader(credentials: SensorCredentials): string {
-  const raw = `${credentials.user}:${credentials.password}`;
-  try {
-    return `Basic ${btoa(raw)}`;
-  } catch {
-    // Non-Latin1 password. Encode via UTF-8 bytes.
-    const bytes = new TextEncoder().encode(raw);
-    let binary = '';
-    bytes.forEach((b) => {
-      binary += String.fromCharCode(b);
-    });
-    return `Basic ${btoa(binary)}`;
-  }
+/**
+ * RFC 7617 Basic credentials, always as UTF-8.
+ *
+ * M16: btoa() was tried first, and it succeeds on any Latin-1 text — so
+ * "café" was sent Latin-1 encoded while the firmware decodes UTF-8. Every try
+ * was a 401 and counted toward the lockout. The bytes are now always UTF-8.
+ */
+export function basicAuthHeader(credentials: SensorCredentials): string {
+  const bytes = new TextEncoder().encode(`${credentials.user}:${credentials.password}`);
+  let binary = '';
+  bytes.forEach((b) => {
+    binary += String.fromCharCode(b);
+  });
+  return `Basic ${btoa(binary)}`;
+}
+
+/**
+ * M31 (firmware 7): every write must say it is JSON, which a cross-site web
+ * page cannot do without the sensor's permission. A POST therefore always
+ * carries a JSON body, `{}` when there is nothing to say.
+ */
+function requestBody(options: RequestOptions): unknown {
+  if (options.body !== undefined) return options.body;
+  return options.method === 'POST' ? {} : undefined;
 }
 
 function buildHeaders(options: RequestOptions): Record<string, string> {
   const headers: Record<string, string> = {};
-  if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+  if (requestBody(options) !== undefined) headers['Content-Type'] = 'application/json';
   if (options.credentials) headers['Authorization'] = basicAuthHeader(options.credentials);
   return headers;
 }
@@ -85,6 +100,38 @@ function parseBody<T>(data: unknown): T | null {
 }
 
 const ABORTED: HttpResult<never> = { ok: false, status: 0, data: null, error: 'aborted' };
+const TIMED_OUT: HttpResult<never> = { ok: false, status: 0, data: null, error: 'timeout' };
+
+/**
+ * Resolves with `fallback` when the deadline passes or the signal aborts,
+ * whichever comes first, unless `work` settles before either.
+ */
+function withDeadline<T>(
+  work: Promise<HttpResult<T>>,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<HttpResult<T>> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (result: HttpResult<T>) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(result);
+    };
+    const onAbort = () => finish(ABORTED);
+    const timer = setTimeout(() => finish(TIMED_OUT), timeoutMs);
+    signal?.addEventListener('abort', onAbort);
+    work.then(finish, (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(error);
+    });
+  });
+}
 
 /**
  * WEB-29: this path ignored `options.signal` entirely.
@@ -102,25 +149,32 @@ const ABORTED: HttpResult<never> = { ok: false, status: 0, data: null, error: 'a
  */
 async function viaNative<T>(url: string, options: RequestOptions): Promise<HttpResult<T>> {
   if (options.signal?.aborted) return ABORTED;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT;
 
-  const response = await CapacitorHttp.request({
+  /*
+   * M17: the timeout used to be given to the native layer twice — once for
+   * connecting and again for reading — so a request could take twice as long
+   * as asked, a name lookup was not covered at all, and an abort was only
+   * noticed after the native call returned. The native timeouts are now a
+   * backstop, and the real deadline (and abort) are enforced here, around the
+   * whole call. A request cut off this way may still finish natively; its
+   * answer is simply ignored.
+   */
+  const work = CapacitorHttp.request({
     url,
     method: options.method ?? 'GET',
     headers: buildHeaders(options),
-    data: options.body,
-    connectTimeout: options.timeoutMs ?? DEFAULT_TIMEOUT,
-    readTimeout: options.timeoutMs ?? DEFAULT_TIMEOUT,
-    // The firmware never sets cookies; skip the cookie jar entirely.
+    data: requestBody(options),
+    connectTimeout: timeoutMs,
+    readTimeout: timeoutMs,
     disableRedirects: false,
-  });
-
-  if (options.signal?.aborted) return ABORTED;
-
-  return {
+  }).then((response): HttpResult<T> => ({
     ok: response.status >= 200 && response.status < 300,
     status: response.status,
     data: parseBody<T>(response.data),
-  };
+  }));
+
+  return withDeadline(work, timeoutMs, options.signal);
 }
 
 async function viaFetch<T>(url: string, options: RequestOptions): Promise<HttpResult<T>> {
@@ -135,10 +189,11 @@ async function viaFetch<T>(url: string, options: RequestOptions): Promise<HttpRe
   external?.addEventListener('abort', onExternalAbort);
 
   try {
+    const body = requestBody(options);
     const response = await fetch(url, {
       method: options.method ?? 'GET',
       headers: buildHeaders(options),
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
       // The firmware is stateless; never send credentials implicitly.
       credentials: 'omit',
@@ -151,6 +206,10 @@ async function viaFetch<T>(url: string, options: RequestOptions): Promise<HttpRe
       status: response.status,
       data: parseBody<T>(text),
     };
+  } catch (error) {
+    if (external?.aborted) return ABORTED;
+    if (controller.signal.aborted) return TIMED_OUT;
+    throw error;
   } finally {
     clearTimeout(timeout);
     external?.removeEventListener('abort', onExternalAbort);

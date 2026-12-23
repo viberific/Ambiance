@@ -28,7 +28,6 @@ export function loadSensorMap(): Record<string, SensorInfo> {
       id,
       name: typeof value.name === 'string' ? value.name : 'Unknown Sensor',
       ip: typeof value.ip === 'string' ? value.ip : '',
-      lastSeen: typeof value.lastSeen === 'number' ? value.lastSeen : 0,
       ...(typeof value.hostname === 'string' ? { hostname: value.hostname } : {}),
       ...(typeof value.pairedTvId === 'string' ? { pairedTvId: value.pairedTvId } : {}),
       ...(typeof value.firmwareVersion === 'string'
@@ -70,17 +69,30 @@ export function isSameSensor(a: SensorInfo | undefined, b: SensorInfo): boolean 
     a.ip === b.ip &&
     a.hostname === b.hostname &&
     a.pairedTvId === b.pairedTvId &&
+    // L2: a reflashed sensor kept showing its old firmware version, because a
+    // change of version alone was treated as "nothing new".
+    a.firmwareVersion === b.firmwareVersion &&
     a.passwordNeedsChange === b.passwordNeedsChange
   );
 }
 
-/** Merges an incoming reading over a cached entry without losing known-good data. */
+/**
+ * Merges an incoming reading over a cached entry without losing known-good data.
+ *
+ * M15: the old entry was spread first and an incoming entry with no
+ * pairedTvId simply left the old one in place, so an unpair never stuck (and
+ * was never saved). An incoming entry that carries the pairedTvId key — even
+ * as undefined — now decides it.
+ */
 export function mergeSensor(existing: SensorInfo | undefined, incoming: SensorInfo): SensorInfo {
-  return {
+  const merged: SensorInfo = {
     ...existing,
     ...incoming,
     // A probe by hostname yields no IP; never clobber a good cached address.
     ip: incoming.ip || existing?.ip || '',
     hostname: incoming.hostname ?? existing?.hostname,
   };
+  if ('pairedTvId' in incoming) merged.pairedTvId = incoming.pairedTvId;
+  if (merged.pairedTvId === undefined) delete merged.pairedTvId;
+  return merged;
 }

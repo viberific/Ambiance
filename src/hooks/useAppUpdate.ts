@@ -20,6 +20,7 @@ import {
 } from '../lib/native';
 import {
   buildUpdate,
+  describeCheckFailure,
   isMissingRelease,
   isUpgrade,
   parseRelease,
@@ -30,9 +31,15 @@ import { load, save } from '../lib/storage';
 /**
  * The repository releases are published from. Public information, not a secret
  * — this is the same slug that appears in the URL bar of the project page — so
- * it is safe in the bundle. Overridable at build time for a fork.
+ * it is safe in the bundle.
+ *
+ * H3: the default was blofstedt/Ambiance, the project's old address, and no
+ * release build ever set VITE_UPDATE_REPO, so TVs asked an address that no
+ * longer exists, got a 404 and reported "This is the latest version" forever.
+ * release.yml now sets VITE_UPDATE_REPO to the repository that published the
+ * build, and the default is the project's current home.
  */
-const REPO = import.meta.env.VITE_UPDATE_REPO || 'blofstedt/Ambiance';
+const REPO = import.meta.env.VITE_UPDATE_REPO || 'viberific/Ambiance';
 
 const LATEST_RELEASE_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
 
@@ -40,6 +47,7 @@ const LATEST_RELEASE_URL = `https://api.github.com/repos/${REPO}/releases/latest
 const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 /** Wait for the TV's network to actually come up before the first check. */
 const FIRST_CHECK_DELAY_MS = 45_000;
+const LAST_CHECK_KEY = 'lastUpdateCheck';
 const POLL_STATUS_MS = 500;
 const REQUEST_TIMEOUT_MS = 15_000;
 
@@ -109,7 +117,7 @@ export function useAppUpdate(): UseAppUpdateResult {
   const [errorMessage, setErrorMessage] = useState('');
   const [needsInstallPermission, setNeedsInstallPermission] = useState(false);
   const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(() =>
-    load<number | null>('lastUpdateCheck', null),
+    load<number | null>(LAST_CHECK_KEY, null),
   );
 
   const inFlight = useRef(false);
@@ -119,31 +127,31 @@ export function useAppUpdate(): UseAppUpdateResult {
     inFlight.current = true;
     setCheckState('checking');
     setErrorMessage('');
+    /*
+     * H5: a failed download left the status on 'error', which hides the
+     * Download button, and nothing ever cleared it — the pane was a dead end
+     * until the app restarted. A new check starts from a clean slate unless a
+     * download is genuinely running or waiting to install.
+     */
+    setStatus((previous) => (previous.state === 'error' ? IDLE_UPDATE_STATUS : previous));
 
     void (async () => {
       try {
         const release = parseRelease(await fetchJson(LATEST_RELEASE_URL));
-        if (!release) throw new Error('No published release yet.');
-
-        /*
-         * update.json is fetched from the release's own asset URL rather than
-         * a guessed path, so a release without one degrades gracefully instead
-         * of turning a missing file into a failed check.
-         */
-        const manifestAsset = release.assets.find((asset) => asset.name === 'update.json');
-        let manifest: unknown = null;
-        if (manifestAsset) {
-          try {
-            manifest = await fetchJson(manifestAsset.browser_download_url);
-          } catch {
-            manifest = null;
-          }
-        }
-
-        const candidate = buildUpdate(release, manifest);
         const now = Date.now();
         setLastCheckedAt(now);
-        save('lastUpdateCheck', now);
+        save(LAST_CHECK_KEY, now);
+
+        /*
+         * H2: update.json used to be fetched here. GitHub serves it without a
+         * CORS header, so that fetch always failed and the checksum was never
+         * known. The release workflow now hides the same manifest in the
+         * release notes, which arrive with the release itself.
+         *
+         * L21: a release that parses to nothing (a draft, or one with no tag)
+         * means there is nothing newer to offer, not that the server failed.
+         */
+        const candidate = release ? buildUpdate(release, null, REPO) : null;
 
         if (candidate && isUpgrade(installed, candidate)) {
           setUpdate(candidate);
@@ -153,24 +161,21 @@ export function useAppUpdate(): UseAppUpdateResult {
           setCheckState('current');
         }
       } catch (error) {
-        if (isMissingRelease(error instanceof Error ? error.message : '')) {
+        const message = error instanceof Error ? error.message : '';
+        if (isMissingRelease(message)) {
           /*
            * No release has been published yet — GitHub answers 404. The app is
            * on the newest build there is; that is "up to date", not an outage.
            */
           const now = Date.now();
           setLastCheckedAt(now);
-          save('lastUpdateCheck', now);
+          save(LAST_CHECK_KEY, now);
           setUpdate(null);
           setCheckState('current');
         } else {
           setUpdate(null);
           setCheckState('error');
-          setErrorMessage(
-            error instanceof Error && error.name === 'AbortError'
-              ? 'The update server did not respond.'
-              : 'Could not reach the update server.',
-          );
+          setErrorMessage(describeCheckFailure(message, error instanceof Error ? error.name : ''));
         }
       } finally {
         inFlight.current = false;
@@ -178,11 +183,22 @@ export function useAppUpdate(): UseAppUpdateResult {
     })();
   }, [supported, installed]);
 
-  // First check well after boot, then daily. A TV is switched on and left alone.
+  /*
+   * First check well after boot, then daily. A TV is switched on and left alone.
+   *
+   * E30: the first check used to run 45 seconds after every launch, ignoring
+   * the saved time of the last one. It now waits until a day has passed since
+   * that check (and never less than the 45 seconds the network needs).
+   */
   useEffect(() => {
     if (!supported) return;
 
-    const first = setTimeout(check, FIRST_CHECK_DELAY_MS);
+    const last = load<number | null>(LAST_CHECK_KEY, null);
+    const dueIn =
+      typeof last === 'number' && Number.isFinite(last) && last <= Date.now()
+        ? last + CHECK_INTERVAL_MS - Date.now()
+        : 0;
+    const first = setTimeout(check, Math.max(FIRST_CHECK_DELAY_MS, dueIn));
     const repeat = setInterval(check, CHECK_INTERVAL_MS);
     return () => {
       clearTimeout(first);
@@ -202,6 +218,19 @@ export function useAppUpdate(): UseAppUpdateResult {
     return () => clearInterval(timer);
   }, [supported, polling]);
 
+  const startDownload = useCallback((target: AvailableUpdate) => {
+    setNeedsInstallPermission(false);
+    startUpdateDownload(target.apkUrl, target.sha256, target.versionName);
+    // Read back rather than assume: the native side refuses some downloads
+    // outright (an untrusted address, no checksum) and says why.
+    const native = readUpdateStatus();
+    setStatus(
+      native.state === 'idle'
+        ? { state: 'downloading', progress: 0, error: '', versionName: target.versionName }
+        : native,
+    );
+  }, []);
+
   const download = useCallback(() => {
     if (!update) return;
 
@@ -210,15 +239,46 @@ export function useAppUpdate(): UseAppUpdateResult {
       setNeedsInstallPermission(true);
       return;
     }
-    setNeedsInstallPermission(false);
+    startDownload(update);
+  }, [update, startDownload]);
 
-    startUpdateDownload(update.apkUrl, update.sha256 ?? '', update.versionName);
-    setStatus({ state: 'downloading', progress: 0, error: '', versionName: update.versionName });
-  }, [update]);
+  /*
+   * H4: after the user grants the install permission in Android's settings
+   * and comes back, needsInstallPermission stayed true, so the screen kept
+   * offering "Open permission screen" in place of Download until the app
+   * restarted. Coming back to the app now re-checks the grant, carries on with
+   * the download the user asked for, and (H5) picks up whatever the native
+   * side did meanwhile — including backing out of Android's installer.
+   */
+  const updateRef = useRef(update);
+  updateRef.current = update;
+  const needsPermissionRef = useRef(needsInstallPermission);
+  needsPermissionRef.current = needsInstallPermission;
+
+  useEffect(() => {
+    if (!supported) return;
+    const onReturn = () => {
+      if (document.visibilityState !== 'visible') return;
+      setStatus((previous) => (previous.state === 'idle' ? previous : readUpdateStatus()));
+      if (needsPermissionRef.current && canInstallPackages()) {
+        const pending = updateRef.current;
+        if (pending) startDownload(pending);
+        else setNeedsInstallPermission(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onReturn);
+    window.addEventListener('focus', onReturn);
+    return () => {
+      document.removeEventListener('visibilitychange', onReturn);
+      window.removeEventListener('focus', onReturn);
+    };
+  }, [supported, startDownload]);
 
   const install = useCallback(() => {
     installDownloadedUpdate();
-    setStatus((previous) => ({ ...previous, state: 'installing' }));
+    // H5: the native side reports its own failure ("Android would not open the
+    // installer…") synchronously; it used to be hidden behind 'installing'.
+    setStatus(readUpdateStatus());
   }, []);
 
   const cancel = useCallback(() => {
