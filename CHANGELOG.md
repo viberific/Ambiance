@@ -71,8 +71,6 @@ caches and skips work that a change cannot affect, and dead code is removed.
   until the slider is selected, by design for the remote.
 - **L49:** plain HTTP is still allowed, because the sensor only speaks HTTP on
   the local network; GitHub hosts are HTTPS-only.
-- **L56, L59:** actions and tool versions are pinned; confirm the pins on the
-  first CI run.
 - **L64:** the firmware works around an Arduino core bug it cannot fix.
 - **E2, E18:** fewer texture layers and no scaling on blurred surfaces, but the
   colour grade and fades remain.
