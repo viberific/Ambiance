@@ -303,3 +303,9 @@ jobs:
           mkdir -p build/ambient_sensor
           cp firmware/ambient_sensor.ino build/ambient_sensor/
           arduino-cli compile --fqbn esp32:esp32:esp32 build/ambient_sensor
+
+      - name: Show generated prototypes (temporary diagnostic)
+        if: failure()
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32 --preprocess build/ambient_sensor > pre.cpp || true
+          grep -n 'extern\|#line 1 \|^[a-zA-Z].*);$' pre.cpp | head -150
